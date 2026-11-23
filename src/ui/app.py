@@ -80,7 +80,6 @@ class AppNutricion(tk.Tk):
         self._entries_micro: dict[int, tk.Entry] = {}
         self._nombres_micro: dict[int, str] = {}
         self.mapa_ingredientes: dict[str, int] = {}
-        self.mapa_productos:    dict[str, int] = {}
         self.ingrediente_actual_id: int | None = None
         self._critico_var = tk.BooleanVar(value=False)
 
@@ -101,11 +100,6 @@ class AppNutricion(tk.Tk):
         self._entries_micro.clear()
         self._nombres_micro.clear()
         self.ingrediente_actual_id = None
-
-    def _titulo(self, parent, texto):
-        lbl = tk.Label(parent, text=texto, font=FONT_TITULO, bg=COLOR_BG, fg=COLOR_TEXTO)
-        lbl.pack(pady=(16, 8))
-        return lbl
 
     def _boton(self, parent, texto, comando,
                color_bg="#E0E0E0", color_fg=COLOR_TEXTO, ancho=28):
@@ -141,13 +135,30 @@ class AppNutricion(tk.Tk):
                   lambda e: canvas.yview_scroll(int(-1*(e.delta/120)), "units"))
         return outer, inner, canvas
 
-    def _barra_botones(self, volver_cmd, guardar_cmd, guardar_texto="💾  Guardar"):
-        frame = tk.Frame(self.container, bg=COLOR_BG)
-        frame.pack(fill="x", padx=20, pady=(4, 0))
-        self._boton(frame, "← Volver", volver_cmd, ancho=14).pack(side="left", padx=(0, 6))
-        self._boton(frame, guardar_texto, guardar_cmd,
-                    color_bg=COLOR_EXITO, color_fg="white", ancho=22).pack(side="right")
-        return frame
+    def _cabecera(self, titulo, volver_cmd, acciones=(), parent=None):
+        """
+        Cabecera estándar de toda vista secundaria (todo lo que no sea el
+        explorador/menú raíz): el botón ← Volver siempre en la esquina
+        superior izquierda, el título a su lado, y las acciones propias de
+        la vista (Guardar, Editar, Ver Tabla Nutricional...) a la derecha.
+        Un solo layout para las seis vistas — nadie tiene que reaprender
+        dónde está "volver" al cambiar de pantalla.
+
+        `acciones`: lista de (texto, comando, kwargs_de_boton); el primer
+        elemento queda más a la derecha (es la acción principal de la vista).
+        `parent`: por defecto self.container; la Tabla Nutricional vive en
+        su propio Toplevel y pasa ese como parent.
+        """
+        fila = tk.Frame(parent or self.container, bg=COLOR_BG)
+        fila.pack(fill="x", padx=15, pady=(14, 4))
+        self._boton(fila, "← Volver", volver_cmd, ancho=12).pack(side="left")
+        tk.Label(fila, text=titulo, font=FONT_TITULO, bg=COLOR_BG).pack(side="left", padx=(14, 0))
+        if acciones:
+            botonera = tk.Frame(fila, bg=COLOR_BG)
+            botonera.pack(side="right")
+            for texto, comando, kwargs in acciones:
+                self._boton(botonera, texto, comando, **kwargs).pack(side="right", padx=(6, 0))
+        return fila
 
     def _combobox_buscable(self, parent, opciones, callback):
         var = tk.StringVar()
@@ -179,15 +190,29 @@ class AppNutricion(tk.Tk):
         self._recargar_mapa_ingredientes()
         return self._combobox_buscable(parent, sorted(self.mapa_ingredientes), callback)
 
-    def _recargar_mapa_productos(self):
-        with Session(engine) as s:
-            q = s.query(Producto).order_by(Producto.nombre)
-            prods = q.all()
-            self.mapa_productos = {p.nombre: p.id for p in prods}
+    # Badges que distinguen el origen de cada componente de receta.
+    BADGE_ING  = "[Ingrediente]"
+    BADGE_PROD = "[Producto]"
 
-    def _crear_combobox_producto(self, parent, callback):
-        self._recargar_mapa_productos()
-        return self._combobox_buscable(parent, sorted(self.mapa_productos), callback)
+    def _opciones_componentes(self, excluir_prod_id=None):
+        """
+        Lista única de componentes elegibles para una receta: todos los
+        Ingredientes y todos los Productos (vendibles o de uso interno),
+        excepto el propio Producto en edición (evita auto-referencia directa).
+
+        Retorna {etiqueta_con_badge: (tipo, id, nombre_sin_badge)}.
+        """
+        opciones = {}
+        with Session(engine) as s:
+            for ing in s.query(Ingrediente).order_by(Ingrediente.nombre).all():
+                opciones[f"{self.BADGE_ING} {ing.id_unico}"] = (
+                    "ingrediente", ing.id, ing.id_unico)
+            for p in s.query(Producto).order_by(Producto.nombre).all():
+                if p.id == excluir_prod_id:
+                    continue
+                opciones[f"{self.BADGE_PROD} {p.nombre}"] = (
+                    "producto", p.id, p.nombre)
+        return opciones
 
     def _selectinload_completo(self):
         """Carga eager completa para calcular tabla nutricional recursiva."""
@@ -453,14 +478,17 @@ class AppNutricion(tk.Tk):
         top.config(bg=COLOR_BG)
         top.resizable(True, True)
 
-        # Todo el contenido va dentro del frame con scroll: con la lista de
-        # ingredientes y el desglose de requerimientos ya no cabe en pantalla.
+        # Cabecera fija (no vive dentro del frame con scroll): el ← Volver
+        # y el título quedan siempre visibles aunque se baje en la tabla.
+        self._cabecera(nombre_producto, top.destroy, parent=top)
+
+        # Todo el resto del contenido va dentro del frame con scroll: con la
+        # lista de ingredientes y el desglose de requerimientos ya no cabe
+        # en pantalla.
         outer, cuerpo, _ = self._crear_scroll_frame(top)
         outer.pack(fill="both", expand=True)
 
-        tk.Label(cuerpo, text=nombre_producto, font=FONT_TITULO, bg=COLOR_BG).pack(pady=(14, 2))
-
-        # ── Cabecera: información de proceso (humedad separada) ──
+        # ── Información de proceso (humedad separada) ──
         info_proceso = (f"Humedad: {humedad_final_pct:.2f}%  |  "
                         f"Concentración: {merma_pct:.4f}%  |  Factor: ×{factor:.5f}")
         tk.Label(cuerpo, text=info_proceso, font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#555555").pack()
@@ -725,17 +753,12 @@ class AppNutricion(tk.Tk):
                 self.mostrar_menu_principal()
                 return
 
-            cab = tk.Frame(self.container, bg=COLOR_BG)
-            cab.pack(fill="x", padx=15, pady=(14, 2))
-            tk.Label(cab, text=ing.nombre, font=FONT_TITULO, bg=COLOR_BG).pack(side="left")
-            botones = tk.Frame(cab, bg=COLOR_BG)
-            botones.pack(side="right")
-            self._boton(botones, "✏️ Editar",
-                        lambda: self.mostrar_formulario("modificar", ing_id=ing.id),
-                        color_bg=COLOR_ACENTO, color_fg="white", ancho=12).pack(side="right")
-            self._boton(botones, "📋 Clonar",
-                        lambda: self.mostrar_formulario("crear_desde_existente", ing_id=ing.id),
-                        ancho=12).pack(side="right", padx=(0, 6))
+            self._cabecera(
+                ing.nombre, self.mostrar_menu_principal,
+                [("✏️ Editar", lambda: self.mostrar_formulario("modificar", ing_id=ing.id),
+                  {"color_bg": COLOR_ACENTO, "color_fg": "white", "ancho": 12}),
+                 ("📋 Clonar", lambda: self.mostrar_formulario("crear_desde_existente", ing_id=ing.id),
+                  {"ancho": 12})])
             tk.Label(self.container, text=f"Fabricante: {ing.fabricante}",
                     font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575").pack(anchor="w", padx=15)
 
@@ -865,9 +888,6 @@ class AppNutricion(tk.Tk):
                         font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#9E9E9E").pack(
                             anchor="w", padx=8, pady=(2, 8))
 
-            self._boton(self.container, "← Volver al Explorador", self.mostrar_menu_principal,
-                        ancho=28).pack(pady=10)
-
     def mostrar_detalle_producto(self, prod_id):
         self.limpiar_pantalla()
         with Session(engine) as s:
@@ -877,17 +897,12 @@ class AppNutricion(tk.Tk):
                 self.mostrar_menu_principal()
                 return
 
-            cab = tk.Frame(self.container, bg=COLOR_BG)
-            cab.pack(fill="x", padx=15, pady=(14, 2))
-            tk.Label(cab, text=p.nombre, font=FONT_TITULO, bg=COLOR_BG).pack(side="left")
-            botones = tk.Frame(cab, bg=COLOR_BG)
-            botones.pack(side="right")
-            self._boton(botones, "📊 Ver Tabla Nutricional",
-                        lambda: self._ver_tabla_prod(p.id),
-                        color_bg=COLOR_ACENTO, color_fg="white", ancho=22).pack(side="right")
-            self._boton(botones, "✏️ Editar Producto",
-                        lambda: self.mostrar_formulario_producto("editar", p.id),
-                        ancho=16).pack(side="right", padx=(0, 6))
+            self._cabecera(
+                p.nombre, self.mostrar_menu_principal,
+                [("📊 Ver Tabla Nutricional", lambda: self._ver_tabla_prod(p.id),
+                  {"color_bg": COLOR_ACENTO, "color_fg": "white", "ancho": 22}),
+                 ("✏️ Editar Producto", lambda: self.mostrar_formulario_producto("editar", p.id),
+                  {"ancho": 16})])
 
             badge_txt = ("✅ Vendible (Producto Terminado)" if p.es_vendible
                         else "🔧 Uso Interno / Preparación")
@@ -944,9 +959,6 @@ class AppNutricion(tk.Tk):
             for tipo, nombre, pct in filas_r:
                 tree_r.insert("", "end", values=(tipo, nombre, f"{pct:.3f}"))
 
-            self._boton(cuerpo, "← Volver al Explorador", self.mostrar_menu_principal,
-                        ancho=28).pack(pady=12)
-
     def mostrar_formulario(self, modo, ing_id=None):
         self.limpiar_pantalla()
         self._critico_var = tk.BooleanVar(value=False)
@@ -956,7 +968,15 @@ class AppNutricion(tk.Tk):
             "crear_desde_existente": "Clonar Ingrediente",
             "modificar":             "Modificar Ingrediente",
         }
-        self._titulo(self.container, titulos[modo])
+
+        # Al crear/clonar vuelve al explorador; al modificar vuelve al
+        # detalle de este ingrediente — edición in-place, no a un listado.
+        destino = (self.mostrar_menu_principal if ing_id is None
+                   else lambda: self.mostrar_detalle_ingrediente(ing_id))
+        self._cabecera(
+            titulos[modo], destino,
+            [("💾  Guardar Ingrediente", lambda: self.guardar_ingrediente(modo),
+              {"color_bg": COLOR_EXITO, "color_fg": "white", "ancho": 22})])
 
         if modo in ("crear_desde_existente", "modificar"):
             fb = tk.Frame(self.container, bg=COLOR_BG)
@@ -967,12 +987,6 @@ class AppNutricion(tk.Tk):
                 fb, self.cargar_datos_en_formulario)
             self.combo_busqueda.pack(fill="x", pady=4)
 
-        # Al crear/clonar vuelve al explorador; al modificar vuelve al
-        # detalle de este ingrediente — edición in-place, no a un listado.
-        destino = (self.mostrar_menu_principal if ing_id is None
-                   else lambda: self.mostrar_detalle_ingrediente(ing_id))
-        self._barra_botones(destino, lambda: self.guardar_ingrediente(modo),
-                            "💾  Guardar Ingrediente")
         self._separador(self.container)
 
         # 3 pestañas — ttk.Notebook crea los tres frames de una sola vez y
@@ -1369,21 +1383,23 @@ class AppNutricion(tk.Tk):
 
     def mostrar_formulario_producto(self, modo, prod_id=None):
         self.limpiar_pantalla()
-        self._prod_receta_ing: list[dict] = []
-        self._prod_receta_prod: list[dict] = []
+        # Receta unificada: cada fila lleva su propio tipo, así que una sola
+        # lista reemplaza lo que antes eran dos (_prod_receta_ing/_prod).
+        self._prod_receta: list[dict] = []
         self._prod_costos: list[dict] = []
         self._critico_var = tk.BooleanVar(value=False)
         self._vendible_var = tk.BooleanVar(value=True)
 
         titulo = "Nuevo Producto" if modo == 'crear' else "Editar Producto"
-        self._titulo(self.container, titulo)
 
         # Al crear vuelve al explorador; al editar vuelve al detalle de este
         # producto, no al listado — es el patrón de edición in-place.
         volver = (self.mostrar_menu_principal if modo == 'crear'
                  else lambda: self.mostrar_detalle_producto(prod_id))
-        self._barra_botones(volver, lambda: self._guardar_producto(modo, prod_id),
-                            "💾  Guardar Producto")
+        self._cabecera(
+            titulo, volver,
+            [("💾  Guardar Producto", lambda: self._guardar_producto(modo, prod_id),
+              {"color_bg": COLOR_EXITO, "color_fg": "white", "ancho": 22})])
         self._separador(self.container)
 
         outer, frame_form, _ = self._crear_scroll_frame(self.container)
@@ -1441,75 +1457,49 @@ class AppNutricion(tk.Tk):
                        font=FONT_BOLD, bg=COLOR_BG, fg=COLOR_TEXTO,
                        selectcolor="#FFFFFF", activebackground=COLOR_BG).pack(side="left")
 
-        # ── Sección 2: Receta de ingredientes ──
-        lf2 = tk.LabelFrame(frame_form, text=" Receta de Ingredientes (% en peso) ",
+        # ── Sección 2: Receta unificada (Ingredientes y/o Productos) ──
+        self._prod_opciones = self._opciones_componentes(
+            excluir_prod_id=prod_id if modo == 'editar' else None)
+
+        lf2 = tk.LabelFrame(frame_form, text=" Receta (Ingredientes y/o Productos, % en peso) ",
                             bg=COLOR_BG, font=FONT_NORMAL, fg=COLOR_TEXTO)
         lf2.pack(fill="x", padx=5, pady=5)
 
         fa = tk.Frame(lf2, bg=COLOR_BG)
         fa.pack(fill="x", padx=8, pady=(8, 4))
-        tk.Label(fa, text="Ingrediente:", font=FONT_PEQUEÑA, bg=COLOR_BG).pack(side="left")
-        self._prod_combo_ing = self._crear_combobox_buscable(fa, lambda e: None)
-        self._prod_combo_ing.pack(side="left", padx=4)
+        tk.Label(fa, text="Componente:", font=FONT_PEQUEÑA, bg=COLOR_BG).pack(side="left")
+        self._prod_combo_comp = self._combobox_buscable(
+            fa, sorted(self._prod_opciones, key=str.lower), lambda e: None)
+        self._prod_combo_comp.pack(side="left", padx=4)
         tk.Label(fa, text="%:", font=FONT_PEQUEÑA, bg=COLOR_BG).pack(side="left")
-        self._prod_e_pct_ing = tk.Entry(fa, font=FONT_NORMAL, width=8, relief="solid", bd=1)
-        self._prod_e_pct_ing.pack(side="left", padx=4)
-        self._boton(fa, "➕", self._prod_agregar_ing,
+        self._prod_e_pct = tk.Entry(fa, font=FONT_NORMAL, width=8, relief="solid", bd=1)
+        self._prod_e_pct.pack(side="left", padx=4)
+        self._boton(fa, "➕", self._prod_agregar_comp,
                     color_bg=COLOR_ACENTO, color_fg="white", ancho=4).pack(side="left")
 
         ft = tk.Frame(lf2, bg=COLOR_BG)
         ft.pack(fill="x", padx=8, pady=2)
-        self._prod_tree_receta_ing = ttk.Treeview(ft,
-            columns=("ingrediente", "pct"), show="headings", height=4)
-        self._prod_tree_receta_ing.heading("ingrediente", text="Ingrediente")
-        self._prod_tree_receta_ing.heading("pct", text="%")
-        self._prod_tree_receta_ing.column("ingrediente", width=360)
-        self._prod_tree_receta_ing.column("pct", width=80, anchor="center")
-        sb_i = ttk.Scrollbar(ft, orient="vertical", command=self._prod_tree_receta_ing.yview)
-        self._prod_tree_receta_ing.configure(yscrollcommand=sb_i.set)
-        self._prod_tree_receta_ing.pack(side="left", fill="x", expand=True)
-        sb_i.pack(side="right", fill="y")
+        self._prod_tree_receta = ttk.Treeview(ft,
+            columns=("origen", "componente", "pct"), show="headings", height=7)
+        self._prod_tree_receta.heading("origen", text="Origen")
+        self._prod_tree_receta.heading("componente", text="Componente")
+        self._prod_tree_receta.heading("pct", text="%")
+        self._prod_tree_receta.column("origen", width=100, anchor="center")
+        self._prod_tree_receta.column("componente", width=340)
+        self._prod_tree_receta.column("pct", width=80, anchor="center")
+        self._prod_tree_receta.tag_configure("ingrediente", foreground="#1B5E20")
+        self._prod_tree_receta.tag_configure("producto", foreground="#0D47A1")
+        sb_r = ttk.Scrollbar(ft, orient="vertical", command=self._prod_tree_receta.yview)
+        self._prod_tree_receta.configure(yscrollcommand=sb_r.set)
+        self._prod_tree_receta.pack(side="left", fill="x", expand=True)
+        sb_r.pack(side="right", fill="y")
 
         fc = tk.Frame(lf2, bg=COLOR_BG)
         fc.pack(fill="x", padx=8, pady=(2, 8))
-        self._boton(fc, "🗑️ Quitar fila", self._prod_quitar_ing,
-                    color_bg=COLOR_PELIGRO, color_fg="white", ancho=14).pack(side="right")
-
-        # ── Sección 2b: Composición de otros Productos ──
-        lf2b = tk.LabelFrame(frame_form, text=" Composición de Productos (% en peso) ",
-                             bg=COLOR_BG, font=FONT_NORMAL, fg=COLOR_TEXTO)
-        lf2b.pack(fill="x", padx=5, pady=5)
-
-        fa2 = tk.Frame(lf2b, bg=COLOR_BG)
-        fa2.pack(fill="x", padx=8, pady=(8, 4))
-        tk.Label(fa2, text="Producto:", font=FONT_PEQUEÑA, bg=COLOR_BG).pack(side="left")
-        self._prod_combo_prod = self._crear_combobox_producto(fa2, lambda e: None)
-        self._prod_combo_prod.pack(side="left", padx=4)
-        tk.Label(fa2, text="%:", font=FONT_PEQUEÑA, bg=COLOR_BG).pack(side="left")
-        self._prod_e_pct_prod = tk.Entry(fa2, font=FONT_NORMAL, width=8, relief="solid", bd=1)
-        self._prod_e_pct_prod.pack(side="left", padx=4)
-        self._boton(fa2, "➕", self._prod_agregar_prod,
-                    color_bg=COLOR_ACENTO, color_fg="white", ancho=4).pack(side="left")
-
-        ft2 = tk.Frame(lf2b, bg=COLOR_BG)
-        ft2.pack(fill="x", padx=8, pady=2)
-        self._prod_tree_receta_prod = ttk.Treeview(ft2,
-            columns=("producto", "pct"), show="headings", height=4)
-        self._prod_tree_receta_prod.heading("producto", text="Producto")
-        self._prod_tree_receta_prod.heading("pct", text="%")
-        self._prod_tree_receta_prod.column("producto", width=360)
-        self._prod_tree_receta_prod.column("pct", width=80, anchor="center")
-        sb_p = ttk.Scrollbar(ft2, orient="vertical", command=self._prod_tree_receta_prod.yview)
-        self._prod_tree_receta_prod.configure(yscrollcommand=sb_p.set)
-        self._prod_tree_receta_prod.pack(side="left", fill="x", expand=True)
-        sb_p.pack(side="right", fill="y")
-
-        fc2 = tk.Frame(lf2b, bg=COLOR_BG)
-        fc2.pack(fill="x", padx=8, pady=(2, 4))
-        self._prod_lbl_total = tk.Label(fc2, text="Total: 0.00%",
+        self._prod_lbl_total = tk.Label(fc, text="Total: 0.00%",
                                         font=FONT_NORMAL, bg=COLOR_BG, fg=COLOR_PELIGRO)
         self._prod_lbl_total.pack(side="left")
-        self._boton(fc2, "🗑️ Quitar fila", self._prod_quitar_prod,
+        self._boton(fc, "🗑️ Quitar fila", self._prod_quitar_comp,
                     color_bg=COLOR_PELIGRO, color_fg="white", ancho=14).pack(side="right")
 
         # ── Sección 3: Cascada de costos ──
@@ -1563,8 +1553,8 @@ class AppNutricion(tk.Tk):
     # ── Helpers del formulario Producto ────────────────────────────────────────
 
     def _prod_actualizar_total(self):
-        total_ing = sum(f["pct"] for f in self._prod_receta_ing)
-        total_prod = sum(f["pct"] for f in self._prod_receta_prod)
+        total_ing = sum(f["pct"] for f in self._prod_receta if f["tipo"] == "ingrediente")
+        total_prod = sum(f["pct"] for f in self._prod_receta if f["tipo"] == "producto")
         total = total_ing + total_prod
         ok = abs(total - 100.0) < 0.01
         self._prod_lbl_total.config(
@@ -1574,19 +1564,16 @@ class AppNutricion(tk.Tk):
 
         # Auto-detección de crítico
         hay_critico = False
-        for fila in self._prod_receta_ing:
+        for fila in self._prod_receta:
             with Session(engine) as s:
-                ing = s.get(Ingrediente, fila["ing_id"])
-                if ing and ing.critico:
-                    hay_critico = True
-                    break
-        if not hay_critico:
-            for fila in self._prod_receta_prod:
-                with Session(engine) as s:
-                    p = s.get(Producto, fila["prod_id"], options=self._selectinload_completo())
-                    if p and p.critico_calculado():
-                        hay_critico = True
-                        break
+                if fila["tipo"] == "ingrediente":
+                    ing = s.get(Ingrediente, fila["id"])
+                    hay_critico = bool(ing and ing.critico)
+                else:
+                    p = s.get(Producto, fila["id"], options=self._selectinload_completo())
+                    hay_critico = bool(p and p.critico_calculado())
+            if hay_critico:
+                break
         if hay_critico and not self._critico_var.get():
             self._lbl_critico_auto.config(
                 text="⚠️ Auto-detección: ingrediente crítico encontrado",
@@ -1599,27 +1586,21 @@ class AppNutricion(tk.Tk):
             self._lbl_critico_auto.config(
                 text="(aplica sellos de advertencia)", fg="#757575")
 
-    def _prod_refrescar_tree_receta_ing(self):
-        for item in self._prod_tree_receta_ing.get_children():
-            self._prod_tree_receta_ing.delete(item)
-        for fila in self._prod_receta_ing:
-            self._prod_tree_receta_ing.insert("", "end",
-                values=(fila["nombre"], f"{fila['pct']:.4f}"))
+    def _prod_refrescar_tree_receta(self):
+        for item in self._prod_tree_receta.get_children():
+            self._prod_tree_receta.delete(item)
+        for i, fila in enumerate(self._prod_receta):
+            badge = self.BADGE_ING if fila["tipo"] == "ingrediente" else self.BADGE_PROD
+            self._prod_tree_receta.insert(
+                "", "end", iid=str(i), tags=(fila["tipo"],),
+                values=(badge, fila["nombre"], f"{fila['pct']:.4f}"))
         self._prod_actualizar_total()
 
-    def _prod_refrescar_tree_receta_prod(self):
-        for item in self._prod_tree_receta_prod.get_children():
-            self._prod_tree_receta_prod.delete(item)
-        for fila in self._prod_receta_prod:
-            self._prod_tree_receta_prod.insert("", "end",
-                values=(fila["nombre"], f"{fila['pct']:.4f}"))
-        self._prod_actualizar_total()
-
-    def _prod_agregar_ing(self):
-        nombre = self._prod_combo_ing.get().strip()
-        pct_str = self._prod_e_pct_ing.get().strip().replace(",", ".")
-        if not nombre or nombre not in self.mapa_ingredientes:
-            messagebox.showerror("Error", "Selecciona un ingrediente válido de la lista.")
+    def _prod_agregar_comp(self):
+        etiqueta = self._prod_combo_comp.get().strip()
+        pct_str = self._prod_e_pct.get().strip().replace(",", ".")
+        if not etiqueta or etiqueta not in self._prod_opciones:
+            messagebox.showerror("Error", "Selecciona un componente válido de la lista.")
             return
         try:
             pct = float(pct_str)
@@ -1628,60 +1609,26 @@ class AppNutricion(tk.Tk):
         except ValueError:
             messagebox.showerror("Error", "Ingresa un porcentaje válido (número > 0).")
             return
-        for fila in self._prod_receta_ing:
-            if fila["ing_id"] == self.mapa_ingredientes[nombre]:
+        tipo, comp_id, nombre = self._prod_opciones[etiqueta]
+        # Un mismo componente (mismo tipo e id) no se duplica: se actualiza su %.
+        for fila in self._prod_receta:
+            if fila["tipo"] == tipo and fila["id"] == comp_id:
                 fila["pct"] = pct
-                self._prod_refrescar_tree_receta_ing()
-                self._prod_e_pct_ing.delete(0, tk.END)
-                return
-        self._prod_receta_ing.append({"ing_id": self.mapa_ingredientes[nombre],
-                                       "nombre": nombre, "pct": pct})
-        self._prod_refrescar_tree_receta_ing()
-        self._prod_combo_ing.set("")
-        self._prod_e_pct_ing.delete(0, tk.END)
+                break
+        else:
+            self._prod_receta.append(
+                {"tipo": tipo, "id": comp_id, "nombre": nombre, "pct": pct})
+            self._prod_combo_comp.set("")
+        self._prod_refrescar_tree_receta()
+        self._prod_e_pct.delete(0, tk.END)
 
-    def _prod_quitar_ing(self):
-        sel = self._prod_tree_receta_ing.selection()
+    def _prod_quitar_comp(self):
+        sel = self._prod_tree_receta.selection()
         if not sel:
             messagebox.showerror("Sin selección", "Selecciona una fila para quitar.")
             return
-        nombre = self._prod_tree_receta_ing.item(sel[0])["values"][0]
-        self._prod_receta_ing = [f for f in self._prod_receta_ing if f["nombre"] != nombre]
-        self._prod_refrescar_tree_receta_ing()
-
-    def _prod_agregar_prod(self):
-        nombre = self._prod_combo_prod.get().strip()
-        pct_str = self._prod_e_pct_prod.get().strip().replace(",", ".")
-        if not nombre or nombre not in self.mapa_productos:
-            messagebox.showerror("Error", "Selecciona un Producto válido de la lista.")
-            return
-        try:
-            pct = float(pct_str)
-            if pct <= 0:
-                raise ValueError()
-        except ValueError:
-            messagebox.showerror("Error", "Ingresa un porcentaje válido (número > 0).")
-            return
-        for fila in self._prod_receta_prod:
-            if fila["prod_id"] == self.mapa_productos[nombre]:
-                fila["pct"] = pct
-                self._prod_refrescar_tree_receta_prod()
-                self._prod_e_pct_prod.delete(0, tk.END)
-                return
-        self._prod_receta_prod.append({"prod_id": self.mapa_productos[nombre],
-                                        "nombre": nombre, "pct": pct})
-        self._prod_refrescar_tree_receta_prod()
-        self._prod_combo_prod.set("")
-        self._prod_e_pct_prod.delete(0, tk.END)
-
-    def _prod_quitar_prod(self):
-        sel = self._prod_tree_receta_prod.selection()
-        if not sel:
-            messagebox.showerror("Sin selección", "Selecciona una fila para quitar.")
-            return
-        nombre = self._prod_tree_receta_prod.item(sel[0])["values"][0]
-        self._prod_receta_prod = [f for f in self._prod_receta_prod if f["nombre"] != nombre]
-        self._prod_refrescar_tree_receta_prod()
+        del self._prod_receta[int(sel[0])]
+        self._prod_refrescar_tree_receta()
 
     def _prod_refrescar_tree_costos(self):
         for item in self._prod_tree_costos.get_children():
@@ -1741,16 +1688,18 @@ class AppNutricion(tk.Tk):
             if p.trazas:
                 self._prod_entries["trazas"].insert(0, p.trazas)
             for rel in p.receta_ingredientes:
-                self._prod_receta_ing.append({
-                    "ing_id": rel.ingrediente_id,
+                self._prod_receta.append({
+                    "tipo": "ingrediente",
+                    "id": rel.ingrediente_id,
                     "nombre": rel.ingrediente.id_unico,
-                    "pct":    round(rel.proporcion * 100.0, 6),
+                    "pct": round(rel.proporcion * 100.0, 6),
                 })
             for comp in p.receta_productos:
-                self._prod_receta_prod.append({
-                    "prod_id": comp.hijo_id,
-                    "nombre":  comp.hijo.nombre,
-                    "pct":     round(comp.proporcion * 100.0, 6),
+                self._prod_receta.append({
+                    "tipo": "producto",
+                    "id": comp.hijo_id,
+                    "nombre": comp.hijo.nombre,
+                    "pct": round(comp.proporcion * 100.0, 6),
                 })
             for co in p.costos_operativos:
                 self._prod_costos.append({
@@ -1758,8 +1707,7 @@ class AppNutricion(tk.Tk):
                     "tipo":   co.tipo,
                     "valor":  round(co.valor * 100.0, 6) if co.tipo == "porcentual" else co.valor,
                 })
-        self._prod_refrescar_tree_receta_ing()
-        self._prod_refrescar_tree_receta_prod()
+        self._prod_refrescar_tree_receta()
         self._prod_refrescar_tree_costos()
 
     def _guardar_producto(self, modo, prod_id):
@@ -1772,12 +1720,11 @@ class AppNutricion(tk.Tk):
 
             if not nombre:
                 raise ValueError("El nombre del Producto no puede estar vacío.")
-            if not self._prod_receta_ing and not self._prod_receta_prod:
+            if not self._prod_receta:
                 raise ValueError("Agrega al menos un ingrediente o producto a la receta.")
 
             humedad_f = float(h_str) / 100.0 if h_str else 0.0
-            total_pct = (sum(f["pct"] for f in self._prod_receta_ing)
-                        + sum(f["pct"] for f in self._prod_receta_prod))
+            total_pct = sum(f["pct"] for f in self._prod_receta)
             if abs(total_pct - 100.0) > 0.01:
                 raise ValueError(
                     f"Los porcentajes deben sumar 100%.\nTotal actual: {total_pct:.4f}%")
@@ -1820,18 +1767,19 @@ class AppNutricion(tk.Tk):
                     p.costos_operativos = []
                     s.flush()
 
-                for fila in self._prod_receta_ing:
-                    s.add(RecetaIngrediente(
-                        producto_id=p.id,
-                        ingrediente_id=fila["ing_id"],
-                        proporcion=fila["pct"] / 100.0,
-                    ))
-                for fila in self._prod_receta_prod:
-                    s.add(RecetaProducto(
-                        padre_id=p.id,
-                        hijo_id=fila["prod_id"],
-                        proporcion=fila["pct"] / 100.0,
-                    ))
+                for fila in self._prod_receta:
+                    if fila["tipo"] == "ingrediente":
+                        s.add(RecetaIngrediente(
+                            producto_id=p.id,
+                            ingrediente_id=fila["id"],
+                            proporcion=fila["pct"] / 100.0,
+                        ))
+                    else:
+                        s.add(RecetaProducto(
+                            padre_id=p.id,
+                            hijo_id=fila["id"],
+                            proporcion=fila["pct"] / 100.0,
+                        ))
                 for i, fila in enumerate(self._prod_costos, 1):
                     valor_db = (fila["valor"] / 100.0 if fila["tipo"] == "porcentual"
                                 else fila["valor"])
@@ -1932,10 +1880,9 @@ class AppNutricion(tk.Tk):
         el placeholder de la carpeta en el explorador.
         """
         self.limpiar_pantalla()
+        self._cabecera("Normativas", self.mostrar_menu_principal)
         frame = tk.Frame(self.container, bg=COLOR_BG)
         frame.pack(expand=True, fill="both")
         tk.Label(frame, text="📋", font=("Segoe UI", 40), bg=COLOR_BG).pack(pady=(60, 10))
         tk.Label(frame, text="Módulo de Normativas en desarrollo / Próximamente",
                  font=FONT_BOLD, bg=COLOR_BG, fg="#757575").pack()
-        self._boton(frame, "← Volver al Explorador", self.mostrar_menu_principal,
-                    ancho=28).pack(pady=24)
