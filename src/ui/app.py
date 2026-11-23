@@ -21,6 +21,8 @@ from src.etiquetado import (consolidar_etiquetado, DECLARABLES, SIN_CODES,
                             TIPO_ALERGENO, TIPO_COLORANTE, TIPO_EDULCORANTE,
                             TIPO_POLIALCOHOL, TIPO_ADVERTENCIA, TIPO_TRAZA)
 from src.utils.redondeo import redondear_minsal
+from src.utils.matriz_nutricional import construir_matriz
+from src.ui.matriz_widget import MatrizNutricional
 
 # ── Paleta y fuentes ───────────────────────────────────────────────────────────
 COLOR_BG     = "#F5F5F5"
@@ -959,6 +961,22 @@ class AppNutricion(tk.Tk):
             for tipo, nombre, pct in filas_r:
                 tree_r.insert("", "end", values=(tipo, nombre, f"{pct:.3f}"))
 
+            lf_m = tk.LabelFrame(cuerpo, text=" Aporte Nutricional por Componente ",
+                                 bg=COLOR_BG, font=FONT_NORMAL, fg=COLOR_TEXTO)
+            lf_m.pack(fill="x", padx=5, pady=5)
+            matriz_w = MatrizNutricional(lf_m)
+            matriz_w.pack(fill="x", padx=8, pady=8)
+            comps = ([{"tipo": "ingrediente", "id": r.ingrediente_id,
+                       "nombre": r.ingrediente.nombre, "pct": r.proporcion * 100.0}
+                      for r in p.receta_ingredientes]
+                     + [{"tipo": "producto", "id": c.hijo_id,
+                         "nombre": c.hijo.nombre, "pct": c.proporcion * 100.0}
+                        for c in p.receta_productos])
+            try:
+                matriz_w.actualizar(construir_matriz(s, comps, p.humedad_final))
+            except Exception as exc:
+                matriz_w.mostrar_mensaje(f"No se pudo calcular la matriz: {exc}")
+
     def mostrar_formulario(self, modo, ing_id=None):
         self.limpiar_pantalla()
         self._critico_var = tk.BooleanVar(value=False)
@@ -1502,6 +1520,16 @@ class AppNutricion(tk.Tk):
         self._boton(fc, "🗑️ Quitar fila", self._prod_quitar_comp,
                     color_bg=COLOR_PELIGRO, color_fg="white", ancho=14).pack(side="right")
 
+        # ── Sección 2b: Matriz de aporte nutricional (tiempo real) ──
+        lf_m = tk.LabelFrame(frame_form, text=" Aporte Nutricional por Componente ",
+                             bg=COLOR_BG, font=FONT_NORMAL, fg=COLOR_TEXTO)
+        lf_m.pack(fill="x", padx=5, pady=5)
+        self._prod_matriz = MatrizNutricional(lf_m)
+        self._prod_matriz.pack(fill="x", padx=8, pady=8)
+        # La humedad final entra en el cálculo de la merma: refrescar al tipear.
+        self._prod_entries["humedad_final"].bind(
+            "<KeyRelease>", lambda e: self._prod_actualizar_matriz())
+
         # ── Sección 3: Cascada de costos ──
         lf3 = tk.LabelFrame(frame_form, text=" Costos Operativos (cascada secuencial) ",
                             bg=COLOR_BG, font=FONT_NORMAL, fg=COLOR_TEXTO)
@@ -1595,6 +1623,22 @@ class AppNutricion(tk.Tk):
                 "", "end", iid=str(i), tags=(fila["tipo"],),
                 values=(badge, fila["nombre"], f"{fila['pct']:.4f}"))
         self._prod_actualizar_total()
+        self._prod_actualizar_matriz()
+
+    def _prod_actualizar_matriz(self):
+        """Recalcula la matriz con la receta y la humedad final actuales del formulario."""
+        h_str = self._prod_entries["humedad_final"].get().strip().replace(",", ".")
+        try:
+            humedad_f = float(h_str) / 100.0 if h_str else 0.0
+        except ValueError:
+            self._prod_matriz.mostrar_mensaje("Humedad final inválida.")
+            return
+        try:
+            with Session(engine) as s:
+                m = construir_matriz(s, self._prod_receta, humedad_f)
+            self._prod_matriz.actualizar(m)
+        except Exception as exc:
+            self._prod_matriz.mostrar_mensaje(f"No se pudo calcular la matriz: {exc}")
 
     def _prod_agregar_comp(self):
         etiqueta = self._prod_combo_comp.get().strip()
