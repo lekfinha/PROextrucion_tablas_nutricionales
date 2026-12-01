@@ -5,7 +5,6 @@ Usa el modelo unificado Producto: no hay distinción entre producto
 intermedio y terminado, cualquiera puede etiquetarse o componer a otro.
 """
 import re
-from collections import Counter
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
 from sqlalchemy.orm import Session, selectinload
@@ -157,13 +156,25 @@ class AppNutricion(tk.Tk):
         """
         fila = tk.Frame(parent or self.container, bg=COLOR_BG)
         fila.pack(fill="x", padx=15, pady=(14, 4))
+        # "Volver" y los botones de acción se empacan PRIMERO para que
+        # reserven su espacio real (ancho fijo, nunca se aplastan); el
+        # título se empaca AL FINAL con el ancho que quede libre, así que
+        # un nombre largo envuelve en vez de invadir los botones.
         self._boton(fila, "← Volver", volver_cmd, ancho=12).pack(side="left")
-        tk.Label(fila, text=titulo, font=FONT_TITULO, bg=COLOR_BG).pack(side="left", padx=(14, 0))
         if acciones:
             botonera = tk.Frame(fila, bg=COLOR_BG)
             botonera.pack(side="right")
             for texto, comando, kwargs in acciones:
                 self._boton(botonera, texto, comando, **kwargs).pack(side="right", padx=(6, 0))
+        titulo_lbl = tk.Label(fila, text=titulo, font=FONT_TITULO, bg=COLOR_BG,
+                              justify="left", anchor="w")
+        titulo_lbl.pack(side="left", fill="both", expand=True, padx=(14, 10))
+        # El ancho real que le toca solo se sabe en tiempo de ejecución (el
+        # resto del layout, incluida la ventana, puede cambiar); recalcular
+        # el wraplength en cada <Configure> es el mismo truco que usa el
+        # canvas de _crear_scroll_frame para su ancho interno.
+        titulo_lbl.bind("<Configure>",
+                        lambda e: titulo_lbl.config(wraplength=max(e.width - 4, 50)))
         return fila
 
     def _combobox_buscable(self, parent, opciones, callback):
@@ -200,11 +211,27 @@ class AppNutricion(tk.Tk):
     BADGE_ING  = "[Ingrediente]"
     BADGE_PROD = "[Producto]"
 
+    def _productos_catalogo(self, s) -> list[Producto]:
+        """
+        Un Producto por familia — el de mayor version_numero ("activa" por
+        defecto) — para el árbol explorador y el selector de componentes.
+        Las versiones anteriores quedan encapsuladas: solo se navegan desde
+        el selector de versión de su propia ficha/editor, no aparecen
+        sueltas en estas listas (evita ensuciar el catálogo principal).
+        """
+        activa_por_familia: dict[int, Producto] = {}
+        for p in s.query(Producto).all():
+            actual = activa_por_familia.get(p.familia_id)
+            if actual is None or p.version_numero > actual.version_numero:
+                activa_por_familia[p.familia_id] = p
+        return sorted(activa_por_familia.values(), key=lambda p: p.nombre.lower())
+
     def _opciones_componentes(self, excluir_prod_id=None):
         """
         Lista única de componentes elegibles para una receta: todos los
-        Ingredientes y todos los Productos (vendibles o de uso interno),
-        excepto el propio Producto en edición (evita auto-referencia directa).
+        Ingredientes y la versión activa de cada Producto (vendible o de uso
+        interno), excepto la familia completa del propio Producto en edición
+        (evita auto-referencia directa, incluso contra otra de sus versiones).
 
         Retorna {etiqueta_con_badge: (tipo, id, nombre_sin_badge)}.
         """
@@ -213,46 +240,133 @@ class AppNutricion(tk.Tk):
             for ing in s.query(Ingrediente).order_by(Ingrediente.nombre).all():
                 opciones[f"{self.BADGE_ING} {ing.id_unico}"] = (
                     "ingrediente", ing.id, ing.id_unico)
-            productos = s.query(Producto).order_by(Producto.nombre).all()
-            # Si una familia tiene más de una versión, el nombre solo no basta
-            # para distinguirlas (ej. v1 "Extrusión" vs el clon, que ya lleva
-            # la etiqueta en el nombre) — se marca TODA la familia por igual.
-            conteo_familia = Counter(p.familia_id for p in productos)
-            for p in productos:
-                if p.id == excluir_prod_id:
+            familia_excluida = None
+            if excluir_prod_id is not None:
+                excluido = s.get(Producto, excluir_prod_id)
+                if excluido is not None:
+                    familia_excluida = excluido.familia_id
+            for p in self._productos_catalogo(s):
+                if p.familia_id == familia_excluida:
                     continue
-                etiqueta = p.nombre
-                if conteo_familia[p.familia_id] > 1 and p.etiqueta_version not in p.nombre:
-                    etiqueta = f"{p.nombre} [{p.etiqueta_version}]"
-                opciones[f"{self.BADGE_PROD} {etiqueta}"] = (
+                opciones[f"{self.BADGE_PROD} {p.nombre}"] = (
                     "producto", p.id, p.nombre)
         return opciones
 
     def _construir_selector_version(self, parent, s, p, on_cambiar):
         """
         Si `p` pertenece a una familia con más de una versión, dibuja un
-        combo "Versión: vN (nota)" con todas ellas. Al elegir otra, llama
-        on_cambiar(id_elegido). No dibuja nada si `p` es la única versión.
+        combo "Versión: vN (nota)" con todas ellas más un botón para
+        renombrar la nota de la que está seleccionada. Al elegir otra
+        versión del combo, llama on_cambiar(id_elegido) (navega). Al
+        renombrar, el combo se actualiza en el momento sin navegar — así
+        no se pierde nada si se usa desde el editor con cambios sin guardar.
+        No dibuja nada si `p` es la única versión.
         """
         familia = (s.query(Producto).filter_by(familia_id=p.familia_id)
                   .order_by(Producto.version_numero).all())
         if len(familia) <= 1:
             return None
-        etiquetas = {m.etiqueta_version: m.id for m in familia}
+        datos = {m.id: m.etiqueta_version for m in familia}
         fila = tk.Frame(parent, bg=COLOR_BG)
         fila.pack(anchor="w", padx=15, pady=(4, 0))
         tk.Label(fila, text="Versión:", font=FONT_NORMAL, bg=COLOR_BG).pack(side="left")
-        var = tk.StringVar(value=p.etiqueta_version)
-        combo = ttk.Combobox(fila, textvariable=var, values=list(etiquetas),
+        var = tk.StringVar(value=datos[p.id])
+        combo = ttk.Combobox(fila, textvariable=var, values=list(datos.values()),
                              width=32, font=FONT_NORMAL, state="readonly")
         combo.pack(side="left", padx=(6, 0))
 
         def _cambio(_event):
-            nuevo_id = etiquetas[var.get()]
-            if nuevo_id != p.id:
+            nuevo_id = next((i for i, et in datos.items() if et == var.get()), None)
+            if nuevo_id is not None and nuevo_id != p.id:
                 on_cambiar(nuevo_id)
         combo.bind("<<ComboboxSelected>>", _cambio)
+
+        def _renombrar():
+            with Session(engine) as s2:
+                nota_actual = s2.get(Producto, p.id).version_nota
+            if not self._prod_renombrar_version(p.id, p.familia_id, nota_actual):
+                return
+            with Session(engine) as s2:
+                nueva_etq = s2.get(Producto, p.id).etiqueta_version
+            datos[p.id] = nueva_etq
+            combo["values"] = list(datos.values())
+            var.set(nueva_etq)
+        self._boton(fila, "✎ Renombrar", _renombrar, ancho=14).pack(side="left", padx=(8, 0))
+        self._boton(fila, "⤴ Guardar como producto nuevo",
+                   lambda: self._prod_extraer_como_producto_nuevo(p.id),
+                   ancho=26).pack(side="left", padx=(8, 0))
         return fila
+
+    def _prod_renombrar_version(self, prod_id, familia_id, nota_actual) -> bool:
+        """
+        Pide el nuevo nombre/nota de una versión y lo guarda, validando que
+        no quede vacío ni repita el de otra versión de la misma familia.
+        Retorna True si guardó.
+        """
+        nuevo = simpledialog.askstring(
+            "Renombrar versión", "Nombre/nota para esta versión:",
+            initialvalue=nota_actual or "", parent=self)
+        if nuevo is None:
+            return False
+        nuevo = nuevo.strip()
+        if not nuevo:
+            messagebox.showerror("Error de validación",
+                                 "El nombre de la versión no puede quedar vacío.")
+            return False
+        with Session(engine) as s:
+            notas_hermanas = [n for (n,) in s.query(Producto.version_nota)
+                              .filter(Producto.familia_id == familia_id,
+                                     Producto.id != prod_id).all()]
+            if any((n or "").strip().lower() == nuevo.lower() for n in notas_hermanas):
+                messagebox.showerror(
+                    "Duplicado", "Ya existe otra versión de este producto con ese nombre.")
+                return False
+            p = s.get(Producto, prod_id)
+            p.version_nota = nuevo
+            s.commit()
+        return True
+
+    def _prod_extraer_como_producto_nuevo(self, prod_id):
+        """
+        Promueve la versión guardada `prod_id` a un Producto independiente:
+        familia propia (nace como v1), nombre nuevo. Es la copia GUARDADA en
+        la base, no el estado sin guardar del editor — para eso ya existe
+        "🔀 Guardar como nueva versión". La familia de origen no se toca ni
+        se repuntea: el nuevo producto queda suelto, visible en el árbol y
+        el selector de componentes como cualquier otro.
+        """
+        nombre_nuevo = simpledialog.askstring(
+            "Guardar como producto nuevo",
+            "Nombre para el nuevo producto independiente:", parent=self)
+        if nombre_nuevo is None:
+            return
+        nombre_nuevo = nombre_nuevo.strip()
+        if not nombre_nuevo:
+            messagebox.showerror("Error de validación", "El nombre no puede quedar vacío.")
+            return
+        try:
+            with Session(engine) as s:
+                original = s.get(Producto, prod_id)
+                if original is None:
+                    messagebox.showerror("Error", "Producto no encontrado.")
+                    return
+                nueva = clonar_version(s, original, nombre_nuevo)
+                s.flush()
+                nueva.familia_id = nueva.id
+                nueva.version_numero = 1
+                nueva.version_nota = None
+                s.commit()
+                nueva_id = nueva.id
+        except IntegrityError:
+            messagebox.showerror("Duplicado", "Ya existe un Producto con ese nombre.")
+            return
+        except Exception as exc:
+            messagebox.showerror("Error inesperado", str(exc))
+            return
+
+        messagebox.showinfo("✅ Producto creado",
+                            f"'{nombre_nuevo}' ahora es un producto independiente.")
+        self.mostrar_detalle_producto(nueva_id)
 
     def _selectinload_completo(self):
         """Carga eager completa para calcular tabla nutricional recursiva."""
@@ -745,7 +859,7 @@ class AppNutricion(tk.Tk):
         nodo_interno = tree.insert(nodo_prod, "end", text="🔧 Preparaciones / Uso Interno",
                                    open=bool(f))
         with Session(engine) as s:
-            for p in s.query(Producto).order_by(Producto.nombre).all():
+            for p in self._productos_catalogo(s):
                 if f and f not in p.nombre.lower():
                     continue
                 raiz = nodo_vend if p.es_vendible else nodo_interno
