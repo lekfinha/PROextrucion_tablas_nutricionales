@@ -21,7 +21,8 @@ from src.etiquetado import (consolidar_etiquetado, DECLARABLES, SIN_CODES,
                             TIPO_ALERGENO, TIPO_COLORANTE, TIPO_EDULCORANTE,
                             TIPO_POLIALCOHOL, TIPO_ADVERTENCIA, TIPO_TRAZA)
 from src.utils.redondeo import redondear_minsal
-from src.utils.matriz_nutricional import construir_matriz
+from src.utils.matriz_nutricional import (construir_arbol_matriz, rebalancear_grupo,
+                                          _receta_directa)
 from src.ui.matriz_widget import MatrizNutricional
 
 # ── Paleta y fuentes ───────────────────────────────────────────────────────────
@@ -964,18 +965,36 @@ class AppNutricion(tk.Tk):
             lf_m = tk.LabelFrame(cuerpo, text=" Aporte Nutricional por Componente ",
                                  bg=COLOR_BG, font=FONT_NORMAL, fg=COLOR_TEXTO)
             lf_m.pack(fill="x", padx=5, pady=5)
-            matriz_w = MatrizNutricional(lf_m)
-            matriz_w.pack(fill="x", padx=8, pady=8)
             comps = ([{"tipo": "ingrediente", "id": r.ingrediente_id,
                        "nombre": r.ingrediente.nombre, "pct": r.proporcion * 100.0}
                       for r in p.receta_ingredientes]
                      + [{"tipo": "producto", "id": c.hijo_id,
                          "nombre": c.hijo.nombre, "pct": c.proporcion * 100.0}
                         for c in p.receta_productos])
-            try:
-                matriz_w.actualizar(construir_matriz(s, comps, p.humedad_final))
-            except Exception as exc:
-                matriz_w.mostrar_mensaje(f"No se pudo calcular la matriz: {exc}")
+            humedad_final_p = p.humedad_final
+            # Drill-down: qué columnas-Producto están expandidas en ESTA vista,
+            # solo mientras dure (se reconstruye si se vuelve a abrir el detalle).
+            expandidos_detalle: set[tuple[str, ...]] = set()
+
+            def _redibujar_matriz_detalle():
+                with Session(engine) as s2:
+                    try:
+                        m = construir_arbol_matriz(s2, comps, humedad_final_p, expandidos_detalle)
+                        matriz_w.actualizar(m)
+                    except Exception as exc:
+                        matriz_w.mostrar_mensaje(f"No se pudo calcular la matriz: {exc}")
+
+            def _toggle_matriz_detalle(ruta):
+                if ruta in expandidos_detalle:
+                    descendientes = {r for r in expandidos_detalle if r[:len(ruta)] == ruta}
+                    expandidos_detalle.difference_update(descendientes)
+                else:
+                    expandidos_detalle.add(ruta)
+                _redibujar_matriz_detalle()
+
+            matriz_w = MatrizNutricional(lf_m, on_toggle=_toggle_matriz_detalle)
+            matriz_w.pack(fill="x", padx=8, pady=8)
+            _redibujar_matriz_detalle()
 
     def mostrar_formulario(self, modo, ing_id=None):
         self.limpiar_pantalla()
@@ -1405,6 +1424,14 @@ class AppNutricion(tk.Tk):
         # lista reemplaza lo que antes eran dos (_prod_receta_ing/_prod).
         self._prod_receta: list[dict] = []
         self._prod_costos: list[dict] = []
+        # Recetas de sub-productos expandidos en la matriz, editables en
+        # memoria (id del sub-producto -> su propia lista de componentes).
+        # Se siembra desde la BD la primera vez que se expande cada uno.
+        self._prod_recetas_anidadas: dict[int, list[dict]] = {}
+        # Cuáles de esas recetas anidadas se tocaron de verdad (no solo se
+        # exploraron) — solo esas se re-guardan y disparan el aviso de
+        # "receta compartida" al presionar Guardar.
+        self._prod_recetas_anidadas_editadas: set[int] = set()
         self._critico_var = tk.BooleanVar(value=False)
         self._vendible_var = tk.BooleanVar(value=True)
 
@@ -1520,11 +1547,20 @@ class AppNutricion(tk.Tk):
         self._boton(fc, "🗑️ Quitar fila", self._prod_quitar_comp,
                     color_bg=COLOR_PELIGRO, color_fg="white", ancho=14).pack(side="right")
 
-        # ── Sección 2b: Matriz de aporte nutricional (tiempo real) ──
+        # ── Sección 2b: Matriz de aporte nutricional (tiempo real, con drill-down) ──
         lf_m = tk.LabelFrame(frame_form, text=" Aporte Nutricional por Componente ",
                              bg=COLOR_BG, font=FONT_NORMAL, fg=COLOR_TEXTO)
         lf_m.pack(fill="x", padx=5, pady=5)
-        self._prod_matriz = MatrizNutricional(lf_m)
+        # Qué columnas-Producto están expandidas y cuáles quedaron excluidas
+        # del rebalanceo automático; sobrevive mientras se edita esta receta
+        # (se reinicia si se vuelve a abrir el formulario).
+        self._prod_matriz_expandidos: set[tuple[str, ...]] = set()
+        self._prod_matriz_bloqueados: set[tuple[str, ...]] = set()
+        self._prod_matriz_ultimo: dict | None = None
+        self._prod_matriz = MatrizNutricional(
+            lf_m, on_toggle=self._prod_toggle_matriz,
+            on_editar_pct=self._prod_editar_pct_matriz,
+            on_toggle_bloqueo=self._prod_toggle_bloqueo_matriz)
         self._prod_matriz.pack(fill="x", padx=8, pady=8)
         # La humedad final entra en el cálculo de la merma: refrescar al tipear.
         self._prod_entries["humedad_final"].bind(
@@ -1632,13 +1668,108 @@ class AppNutricion(tk.Tk):
             humedad_f = float(h_str) / 100.0 if h_str else 0.0
         except ValueError:
             self._prod_matriz.mostrar_mensaje("Humedad final inválida.")
+            self._prod_matriz_ultimo = None
             return
         try:
             with Session(engine) as s:
-                m = construir_matriz(s, self._prod_receta, humedad_f)
+                m = construir_arbol_matriz(s, self._prod_receta, humedad_f,
+                                           self._prod_matriz_expandidos,
+                                           self._prod_matriz_bloqueados,
+                                           self._prod_recetas_anidadas)
             self._prod_matriz.actualizar(m)
+            # Guardado para que la edición de % efectivo pueda ubicar la hoja
+            # por su ruta sin tener que recalcular el árbol de nuevo.
+            self._prod_matriz_ultimo = {h["ruta"]: h for h in m["hojas"]}
         except Exception as exc:
             self._prod_matriz.mostrar_mensaje(f"No se pudo calcular la matriz: {exc}")
+            self._prod_matriz_ultimo = None
+
+    def _prod_toggle_matriz(self, ruta):
+        """Doble clic en un encabezado de la matriz: expande o colapsa esa columna."""
+        if ruta in self._prod_matriz_expandidos:
+            # Al colapsar, también se cierran los nietos que hubiera abiertos
+            # dentro — si no, quedan "huérfanos" sin columna que los muestre.
+            descendientes = {r for r in self._prod_matriz_expandidos if r[:len(ruta)] == ruta}
+            self._prod_matriz_expandidos.difference_update(descendientes)
+        else:
+            self._prod_matriz_expandidos.add(ruta)
+            # Primera vez que se expande este sub-producto: siembra su receta
+            # editable desde la BD, para que la edición de % efectivo tenga
+            # sobre qué lista rebalancear.
+            tipo, id_str = ruta[-1].split(":")
+            id_ = int(id_str)
+            if tipo == "producto" and id_ not in self._prod_recetas_anidadas:
+                with Session(engine) as s:
+                    hijo = s.get(Producto, id_)
+                    if hijo is not None:
+                        self._prod_recetas_anidadas[id_] = _receta_directa(hijo)
+        self._prod_actualizar_matriz()
+
+    def _prod_toggle_bloqueo_matriz(self, ruta):
+        """Clic en el candado de una hoja: la excluye/incluye del rebalanceo."""
+        if ruta in self._prod_matriz_bloqueados:
+            self._prod_matriz_bloqueados.discard(ruta)
+        else:
+            self._prod_matriz_bloqueados.add(ruta)
+        self._prod_actualizar_matriz()
+
+    def _prod_grupo_de(self, ruta):
+        """
+        La lista editable (hermanos bajo el mismo padre inmediato) a la que
+        pertenece una hoja de la matriz, y su índice dentro de ella.
+        Ruta de largo 1 → hoja directa de este producto (self._prod_receta).
+        Ruta más larga → hoja de un sub-producto expandido (su propia receta
+        en self._prod_recetas_anidadas, sembrada al expandirlo).
+        """
+        if len(ruta) == 1:
+            grupo = self._prod_receta
+        else:
+            tipo_padre, id_padre_str = ruta[-2].split(":")
+            grupo = self._prod_recetas_anidadas.get(int(id_padre_str))
+            if grupo is None:
+                return None, None
+        tipo_hoja, id_hoja_str = ruta[-1].split(":")
+        id_hoja = int(id_hoja_str)
+        idx = next((i for i, c in enumerate(grupo)
+                   if c["tipo"] == tipo_hoja and c["id"] == id_hoja), None)
+        return grupo, idx
+
+    def _prod_editar_pct_matriz(self, ruta, texto):
+        """Se confirmó un nuevo % efectivo en la celda de una hoja: rebalancea su grupo."""
+        hoja = (self._prod_matriz_ultimo or {}).get(ruta)
+        if hoja is None or hoja.get("factor_herencia") in (None, 0):
+            self._prod_actualizar_matriz()      # nada que hacer; redibuja el valor tal cual estaba
+            return
+        try:
+            nuevo_efectivo = float(texto.strip().replace(",", "."))
+        except ValueError:
+            messagebox.showerror("Error", "Ingresa un porcentaje válido.")
+            self._prod_actualizar_matriz()
+            return
+
+        grupo, idx = self._prod_grupo_de(ruta)
+        if grupo is None or idx is None:
+            self._prod_actualizar_matriz()
+            return
+
+        nuevo_pct_local = nuevo_efectivo / hoja["factor_herencia"]
+        bloqueados_idx = set()
+        for i, comp in enumerate(grupo):
+            ruta_hermano = ruta[:-1] + (f"{comp['tipo']}:{comp['id']}",)
+            if ruta_hermano in self._prod_matriz_bloqueados:
+                bloqueados_idx.add(i)
+        err = rebalancear_grupo(grupo, idx, nuevo_pct_local, bloqueados_idx)
+        if err:
+            messagebox.showerror("No se pudo rebalancear", err)
+            self._prod_actualizar_matriz()
+            return
+
+        if len(ruta) == 1:
+            self._prod_refrescar_tree_receta()    # también actualiza total + matriz
+        else:
+            tipo_padre, id_padre_str = ruta[-2].split(":")
+            self._prod_recetas_anidadas_editadas.add(int(id_padre_str))
+            self._prod_actualizar_matriz()
 
     def _prod_agregar_comp(self):
         etiqueta = self._prod_combo_comp.get().strip()
@@ -1754,7 +1885,35 @@ class AppNutricion(tk.Tk):
         self._prod_refrescar_tree_receta()
         self._prod_refrescar_tree_costos()
 
+    def _prod_confirmar_recetas_compartidas(self, prod_id) -> bool:
+        """
+        Si alguna receta anidada editada (sub-producto expandido y modificado
+        en la matriz) es usada por OTROS productos además de este, pide
+        confirmación antes de guardar — guardar la cambia para todos ellos.
+        Retorna False si el usuario cancela.
+        """
+        if not self._prod_recetas_anidadas_editadas:
+            return True
+        with Session(engine) as s:
+            for sub_id in self._prod_recetas_anidadas_editadas:
+                otros = (s.query(RecetaProducto.padre_id)
+                         .filter(RecetaProducto.hijo_id == sub_id,
+                                RecetaProducto.padre_id != prod_id)
+                         .distinct().all())
+                if not otros:
+                    continue
+                sub = s.get(Producto, sub_id)
+                nombre_sub = sub.nombre if sub else f"#{sub_id}"
+                if not messagebox.askyesno(
+                        "Receta compartida",
+                        f"'{nombre_sub}' también se usa en {len(otros)} producto(s) más.\n"
+                        "Guardar cambiará su receta para todos ellos.\n\n¿Continuar?"):
+                    return False
+        return True
+
     def _guardar_producto(self, modo, prod_id):
+        if not self._prod_confirmar_recetas_compartidas(prod_id):
+            return
         try:
             nombre = self._prod_entries["nombre"].get().strip()
             desc = self._prod_entries["descripcion"].get().strip()
@@ -1831,6 +1990,26 @@ class AppNutricion(tk.Tk):
                         producto_id=p.id, nombre=fila["nombre"],
                         tipo=fila["tipo"], valor=valor_db, orden=i,
                     ))
+                s.flush()
+
+                # Recetas anidadas que se editaron desde la matriz (edición
+                # directa de % efectivo + rebalanceo dentro de un sub-producto
+                # expandido): se persisten en SU PROPIO Producto, no en este.
+                for sub_id in self._prod_recetas_anidadas_editadas:
+                    sub = s.get(Producto, sub_id)
+                    if sub is None:
+                        continue
+                    sub.receta_ingredientes = []
+                    sub.receta_productos = []
+                    s.flush()
+                    for fila in self._prod_recetas_anidadas[sub_id]:
+                        if fila["tipo"] == "ingrediente":
+                            s.add(RecetaIngrediente(producto_id=sub_id,
+                                                    ingrediente_id=fila["id"],
+                                                    proporcion=fila["pct"] / 100.0))
+                        else:
+                            s.add(RecetaProducto(padre_id=sub_id, hijo_id=fila["id"],
+                                                 proporcion=fila["pct"] / 100.0))
                 s.flush()
 
                 p_l = s.get(Producto, p.id, options=self._selectinload_completo())

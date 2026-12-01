@@ -1,13 +1,18 @@
 """
-Widget de la matriz comparativa de aporte nutricional.
+Widget de la matriz comparativa de aporte nutricional, con drill-down.
 
-Filas = nutrientes; una columna por componente directo de la receta (con su %
-en el encabezado); última columna = Total del producto por 100 g. En cada fila
-se resalta suavemente el componente que más aporta.
+Filas = nutrientes; una columna por componente HOJA de la receta (con su %
+en el encabezado), hasta la profundidad que el usuario haya expandido con
+doble clic; última columna = Total del producto por 100 g. Sobre las hojas,
+una fila de encabezado por cada nivel de expansión agrupa (colspan) a sus
+hijos bajo el nombre del Producto expandido — como columnas agrupadas de una
+tabla dinámica. En cada fila de nutriente se resalta suavemente la hoja que
+más aporta.
 
-Se dibuja con una grilla de Labels (y no un Treeview) porque el resaltado es
-por celda. Tiene scroll horizontal por si hay muchos componentes; el vertical
-lo aporta el formulario que lo contiene.
+Se dibuja con una grilla de Labels (y no un Treeview) porque hace falta tanto
+el resaltado por celda como el colspan/rowspan de los encabezados agrupadores,
+que Treeview no soporta. Tiene scroll horizontal por si hay muchas columnas;
+el vertical lo aporta el formulario que lo contiene.
 """
 
 import tkinter as tk
@@ -19,12 +24,15 @@ BG            = "#F5F5F5"
 BG_FILA_PAR   = "#FFFFFF"
 BG_FILA_IMPAR = "#F0F4F8"
 BG_ENCABEZADO = "#E0E6ED"
+BG_GRUPO      = "#C7D3E0"   # un tono más oscuro: distingue el encabezado agrupador de la hoja
 BG_MAXIMO     = "#FFE9A8"   # tono suave para el componente que más aporta
 FG_MAXIMO     = "#6B4500"
 BG_TOTAL      = "#DCEBFA"
+BG_ERROR      = "#FDECEA"
 FG_ING        = "#1B5E20"
 FG_PROD       = "#0D47A1"
 FG_APAGADO    = "#9E9E9E"
+FG_ERROR      = "#C62828"
 
 FONT        = ("Segoe UI", 9)
 FONT_BOLD   = ("Segoe UI", 9, "bold")
@@ -38,8 +46,19 @@ def _fmt(valor: float) -> str:
 
 
 class MatrizNutricional(tk.Frame):
-    def __init__(self, parent):
+    def __init__(self, parent, on_toggle=None, on_editar_pct=None, on_toggle_bloqueo=None):
+        """
+        `on_toggle(ruta)`: doble clic en un encabezado expandible/expandido.
+        `on_editar_pct(ruta, texto)`: se confirmó un nuevo % efectivo (Enter o
+          foco perdido) en la celda editable de una hoja.
+        `on_toggle_bloqueo(ruta)`: clic en el candado de una hoja.
+        El dueño del widget decide qué hacer y vuelve a llamar a `actualizar()`
+        — este widget no guarda ningún estado de edición/expansión/bloqueo.
+        """
         super().__init__(parent, bg=BG)
+        self._on_toggle = on_toggle
+        self._on_editar_pct = on_editar_pct
+        self._on_toggle_bloqueo = on_toggle_bloqueo
         self._canvas = tk.Canvas(self, bg=BG, highlightthickness=0, height=60)
         self._hbar = ttk.Scrollbar(self, orient="horizontal",
                                    command=self._canvas.xview)
@@ -68,37 +87,98 @@ class MatrizNutricional(tk.Frame):
                  fg="#757575").grid(row=0, column=0, padx=8, pady=10)
         self._ajustar()
 
+    def _bind_doble_clic(self, widget, ruta):
+        if self._on_toggle is not None:
+            widget.bind("<Double-1>", lambda e, r=ruta: self._on_toggle(r))
+
     def actualizar(self, m: dict):
-        """Redibuja la matriz a partir del resultado de construir_matriz()."""
+        """Redibuja la matriz a partir del resultado de construir_arbol_matriz()."""
         if m.get("error"):
             self.mostrar_mensaje("⚠️ " + m["error"])
             return
-        if not m["columnas"]:
+        if not m["hojas"]:
             self.mostrar_mensaje("Agrega componentes a la receta para ver su aporte.")
             return
 
         self._limpiar()
-        cols = m["columnas"]
-        n = len(cols)
+        hojas = m["hojas"]
+        n = len(hojas)
+        profundidad = m["profundidad"]          # niveles de agrupadores sobre las hojas
+        fila_nombres = profundidad              # fila (0-index) del nombre de cada hoja
+        fila_pct = profundidad + 1              # fila del % efectivo editable + candado
+        filas_encabezado = profundidad + 2      # total de filas de encabezado (para rowspan)
 
-        # ── Encabezado ──
+        # ── Encabezados agrupadores (uno por nivel de expansión activo) ──
+        # niveles[0] = el más próximo a la raíz (fila de arriba); el último
+        # queda justo encima de la fila de nombres de hoja.
+        for nivel, grupos in enumerate(m["niveles"]):
+            for g in grupos:
+                colspan = g["col_fin"] - g["col_inicio"]
+                lbl = tk.Label(self._inner, text=f"▼ {g['nombre']}", font=FONT_BOLD,
+                               bg=BG_GRUPO, cursor="hand2", pady=3)
+                lbl.grid(row=nivel, column=g["col_inicio"] + 1, columnspan=colspan,
+                         sticky="nsew", padx=(0, 1), pady=(0, 1))
+                self._bind_doble_clic(lbl, g["ruta"])
+
+        # ── Esquina superior izquierda: etiqueta de la columna de nutrientes ──
         tk.Label(self._inner, text="Nutriente (por 100 g de producto)", font=FONT_BOLD,
-                 bg=BG_ENCABEZADO, anchor="w", width=ANCHO_ETIQUETA,
-                 padx=6, pady=4).grid(row=0, column=0, sticky="nsew", padx=(0, 1), pady=(0, 1))
-        for j, c in enumerate(cols, start=1):
-            es_ing = c["tipo"] == "ingrediente"
-            tk.Label(self._inner,
-                     text=f"{c['nombre']}\n{c['pct']:.2f}%",
-                     font=FONT_BOLD, bg=BG_ENCABEZADO,
-                     fg=FG_ING if es_ing else FG_PROD,
-                     width=ANCHO_CELDA, wraplength=ANCHO_CELDA * 7,
-                     pady=4).grid(row=0, column=j, sticky="nsew", padx=(0, 1), pady=(0, 1))
+                 bg=BG_ENCABEZADO, anchor="w", width=ANCHO_ETIQUETA, padx=6,
+                 pady=4).grid(row=0, column=0, rowspan=filas_encabezado,
+                              sticky="nsew", padx=(0, 1), pady=(0, 1))
+
+        # ── Nombres de hoja: cada una ocupa desde su propio nivel hacia abajo
+        # (rowspan) hasta la fila de nombres, para que la grilla quede
+        # rectangular aunque otras ramas se hayan expandido más profundo. ──
+        for j, h in enumerate(hojas, start=1):
+            con_error = bool(h.get("error"))
+            es_ing = h.get("tipo") == "ingrediente"
+            expandible = h.get("expandible") and not con_error
+            marca = "▶ " if expandible else ""
+            texto = f"{marca}{h['nombre']}"
+            if con_error:
+                texto += "\n⚠️"
+            lbl = tk.Label(self._inner, text=texto, font=FONT_BOLD,
+                           bg=BG_ERROR if con_error else BG_ENCABEZADO,
+                           fg=FG_ERROR if con_error else (FG_ING if es_ing else FG_PROD),
+                           width=ANCHO_CELDA, wraplength=ANCHO_CELDA * 7,
+                           pady=4, cursor="hand2" if expandible else "")
+            lbl.grid(row=h["nivel"], column=j, rowspan=fila_nombres - h["nivel"] + 1,
+                     sticky="nsew", padx=(0, 1), pady=(0, 1))
+            if expandible:
+                self._bind_doble_clic(lbl, h["ruta"])
+
+            # ── % efectivo editable + candado, siempre en la misma fila ──
+            celda_pct = tk.Frame(self._inner, bg=BG_ENCABEZADO)
+            celda_pct.grid(row=fila_pct, column=j, sticky="nsew", padx=(0, 1), pady=(0, 1))
+            if con_error or h.get("pct_efectivo") is None:
+                tk.Label(celda_pct, text="—", font=FONT, bg=BG_ERROR if con_error else BG_ENCABEZADO,
+                         fg=FG_APAGADO, width=ANCHO_CELDA).pack(fill="both", expand=True)
+            else:
+                bloqueado = h.get("bloqueado", False)
+                btn_candado = tk.Label(celda_pct, text="🔒" if bloqueado else "🔓",
+                                       font=FONT, bg=BG_ENCABEZADO,
+                                       fg=FG_ERROR if bloqueado else FG_APAGADO,
+                                       cursor="hand2" if self._on_toggle_bloqueo else "")
+                btn_candado.pack(side="left", padx=(2, 0))
+                if self._on_toggle_bloqueo:
+                    btn_candado.bind("<Button-1>",
+                                     lambda e, r=h["ruta"]: self._on_toggle_bloqueo(r))
+                var = tk.StringVar(value=f"{h['pct_efectivo']:.2f}")
+                entry = tk.Entry(celda_pct, textvariable=var, font=FONT, width=6,
+                                 justify="right", relief="solid", bd=1,
+                                 state="disabled" if not self._on_editar_pct else "normal")
+                entry.pack(side="left", fill="x", expand=True, padx=(2, 2))
+                if self._on_editar_pct:
+                    confirmar = lambda e, r=h["ruta"], v=var: self._on_editar_pct(r, v.get())
+                    entry.bind("<Return>", confirmar)
+                    entry.bind("<FocusOut>", confirmar)
+
         tk.Label(self._inner, text="TOTAL\nProducto", font=FONT_BOLD, bg=BG_TOTAL,
                  width=ANCHO_CELDA, pady=4).grid(
-                     row=0, column=n + 1, sticky="nsew", pady=(0, 1))
+                     row=0, column=n + 1, rowspan=filas_encabezado, sticky="nsew", pady=(0, 1))
 
-        # ── Filas ──
-        for i, fila in enumerate(m["filas"], start=1):
+        # ── Filas de nutrientes ──
+        for i, fila in enumerate(m["filas"], start=fila_pct + 1):
             bg = BG_FILA_PAR if i % 2 else BG_FILA_IMPAR
             tk.Label(self._inner, text=fila["etiqueta"], font=FONT, bg=bg,
                      anchor="w", width=ANCHO_ETIQUETA, padx=6).grid(
@@ -115,10 +195,11 @@ class MatrizNutricional(tk.Frame):
                      bg=BG_TOTAL, anchor="e", width=ANCHO_CELDA, padx=6).grid(
                          row=i, column=n + 1, sticky="nsew")
 
-        f = m["factor"]
+        extra = "  ·  ▶ doble clic en un Producto para ver su receta" if self._on_toggle else ""
+        extra_pct = ("  ·  edita el % y Enter rebalancea el resto  ·  🔒 excluye del rebalanceo"
+                    if self._on_editar_pct else "")
         self._info.config(text=(
-            f"Σ receta: {m['suma_pct']:.2f}%   ·   Concentración por proceso: "
-            f"×{f:.5f} (ya aplicada a cada celda)   ·   ■ componente que más aporta\n"
+            f"Σ receta: {m['suma_pct']:.2f}%   ·   ■ componente que más aporta{extra}{extra_pct}\n"
             "Micronutrientes: aporte de los componentes; no incluye declaraciones "
             "propias del producto."))
         self._ajustar()
