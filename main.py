@@ -1,5 +1,6 @@
 from src.database import (engine, Base, migrar_columnas_faltantes,
-                          sincronizar_catalogo_micronutrientes)
+                          sincronizar_catalogo_micronutrientes,
+                          asegurar_familia_version)
 
 # Importar TODOS los modelos para que Base.metadata los registre
 # y create_all() cree sus tablas en data/nutricion.db
@@ -28,6 +29,9 @@ def inicializar_sistema():
     nuevos_micros = sincronizar_catalogo_micronutrientes()
     if nuevos_micros:
         print("Micronutrientes agregados al catálogo:", ", ".join(nuevos_micros))
+    n_familias = asegurar_familia_version()
+    if n_familias:
+        print(f"Productos sin versionar migrados a v1 de su propia familia: {n_familias}")
 
     # Iniciar la interfaz gráfica
     app = AppNutricion()

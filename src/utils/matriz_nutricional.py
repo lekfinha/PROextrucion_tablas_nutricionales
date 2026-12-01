@@ -220,8 +220,8 @@ def _nodo_arbol(session: Session, componentes: list[dict], humedad_final: float,
             if hijo is None:
                 columnas.append({"grupo": False, "tipo": col["tipo"], "nombre": col["nombre"],
                                  "pct": col["pct"], "pct_efectivo": pct_efectivo,
-                                 "factor_herencia": pct_heredado, "ruta": ruta_col,
-                                 "expandible": True, "valores": aporte})
+                                 "factor_herencia": pct_heredado, "factor_heredado": factor_heredado,
+                                 "ruta": ruta_col, "expandible": True, "valores": aporte})
                 continue
             override = recetas_override.get(col["id"]) if recetas_override else None
             receta_hijo = override if override is not None else _receta_directa(hijo)
@@ -235,8 +235,8 @@ def _nodo_arbol(session: Session, componentes: list[dict], humedad_final: float,
         else:
             columnas.append({"grupo": False, "tipo": col["tipo"], "nombre": col["nombre"],
                              "pct": col["pct"], "pct_efectivo": pct_efectivo,
-                             "factor_herencia": pct_heredado, "ruta": ruta_col,
-                             "expandible": col["tipo"] == "producto",
+                             "factor_herencia": pct_heredado, "factor_heredado": factor_heredado,
+                             "ruta": ruta_col, "expandible": col["tipo"] == "producto",
                              "valores": aporte})
     return {"columnas": columnas, "etiquetas": datos["etiquetas"], "error": None}
 
@@ -283,7 +283,7 @@ def construir_arbol_matriz(session: Session, componentes_raiz: list[dict],
                 if col.get("error"):
                     hojas.append({"ruta": col["ruta"], "tipo": "producto",
                                  "nombre": col["nombre"], "pct": None, "pct_efectivo": None,
-                                 "factor_herencia": None, "nivel": nivel,
+                                 "factor_herencia": None, "factor_heredado": None, "nivel": nivel,
                                  "expandible": True, "bloqueado": False,
                                  "valores": {}, "error": col["error"]})
                     continue
@@ -317,6 +317,48 @@ def construir_arbol_matriz(session: Session, componentes_raiz: list[dict],
 # Edición directa + rebalanceo proporcional (feature 2 de la matriz interactiva)
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _rebalancear_pcts(pcts: list[float], idx_editado: int, nuevo_pct: float,
+                      bloqueados_idx: set[int], clamp: bool) -> tuple[list[float], str | None]:
+    """
+    Núcleo puro: dado el vector de % de un grupo, ¿cuál es el vector
+    resultante de fijar `pcts[idx_editado] = nuevo_pct` y reescalar el resto
+    de los no bloqueados en proporción a sus pesos previos, para que el
+    grupo siga sumando exactamente 100%?
+
+    No modifica `pcts`. `clamp=False` permite devolver valores fuera de
+    [0, 100] (incluso negativos) — lo necesita el Goal Seek para poder
+    EXTRAPOLAR la recta/curva exacta y para reportar el valor imposible tal
+    cual al usuario en vez de recortarlo en silencio.
+    """
+    if clamp:
+        nuevo_pct = max(0.0, min(100.0, nuevo_pct))
+    nuevos = list(pcts)
+    otros_idx = [i for i in range(len(pcts)) if i != idx_editado]
+    fijos_idx = [i for i in otros_idx if i in bloqueados_idx]
+    libres_idx = [i for i in otros_idx if i not in bloqueados_idx]
+
+    suma_fijos = sum(pcts[i] for i in fijos_idx)
+    restante = 100.0 - nuevo_pct - suma_fijos
+    if clamp and restante < -1e-6:
+        return nuevos, (f"Los componentes bloqueados ya suman {suma_fijos:.2f}%; "
+                        f"no caben junto al {nuevo_pct:.2f}% solicitado.")
+    if not libres_idx:
+        if clamp and abs(restante) > 1e-6:
+            return nuevos, "No hay componentes sin bloquear para absorber la diferencia."
+    else:
+        suma_libres_previa = sum(pcts[i] for i in libres_idx)
+        if suma_libres_previa <= 1e-9:
+            # Sin pesos previos de dónde partir: reparte el restante en partes iguales.
+            for i in libres_idx:
+                nuevos[i] = restante / len(libres_idx)
+        else:
+            escala = restante / suma_libres_previa
+            for i in libres_idx:
+                nuevos[i] = pcts[i] * escala
+    nuevos[idx_editado] = nuevo_pct
+    return nuevos, None
+
+
 def rebalancear_grupo(grupo: list[dict], idx_editado: int, nuevo_pct: float,
                       bloqueados_idx: set[int]) -> str | None:
     """
@@ -324,33 +366,113 @@ def rebalancear_grupo(grupo: list[dict], idx_editado: int, nuevo_pct: float,
     los componentes del MISMO grupo (misma lista — mismos hermanos bajo un
     mismo padre inmediato) en proporción a sus pesos relativos previos, para
     que el grupo siga sumando exactamente 100%. Los índices en
-    `bloqueados_idx` quedan fijos y absorben nada del ajuste.
+    `bloqueados_idx` quedan fijos y no absorben nada del ajuste.
 
     Modifica `grupo` in-place. Retorna un mensaje de error (sin tocar nada)
     si la operación no es posible, o None si se aplicó.
     """
-    nuevo_pct = max(0.0, min(100.0, nuevo_pct))
-    otros_idx = [i for i in range(len(grupo)) if i != idx_editado]
-    fijos_idx = [i for i in otros_idx if i in bloqueados_idx]
-    libres_idx = [i for i in otros_idx if i not in bloqueados_idx]
-
-    suma_fijos = sum(grupo[i]["pct"] for i in fijos_idx)
-    restante = 100.0 - nuevo_pct - suma_fijos
-    if restante < -1e-6:
-        return (f"Los componentes bloqueados ya suman {suma_fijos:.2f}%; "
-               f"no caben junto al {nuevo_pct:.2f}% solicitado.")
-    if not libres_idx:
-        if abs(restante) > 1e-6:
-            return "No hay componentes sin bloquear para absorber la diferencia."
-    else:
-        suma_libres_previa = sum(grupo[i]["pct"] for i in libres_idx)
-        if suma_libres_previa <= 1e-9:
-            # Sin pesos previos de dónde partir: reparte el restante en partes iguales.
-            for i in libres_idx:
-                grupo[i]["pct"] = restante / len(libres_idx)
-        else:
-            escala = restante / suma_libres_previa
-            for i in libres_idx:
-                grupo[i]["pct"] = grupo[i]["pct"] * escala
-    grupo[idx_editado]["pct"] = nuevo_pct
+    pcts = [c["pct"] for c in grupo]
+    nuevos, err = _rebalancear_pcts(pcts, idx_editado, nuevo_pct, bloqueados_idx, clamp=True)
+    if err:
+        return err
+    for c, p in zip(grupo, nuevos):
+        c["pct"] = p
     return None
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Solver de una variable ("Buscar objetivo" / Goal Seek) — reemplaza al
+# optimizador multivariable anterior. Exacto y determinista: dentro de un
+# mismo régimen de merma el aporte de un grupo es una función afín (sin
+# merma) o racional de primer grado (con merma) de p_k, así que se resuelve
+# en forma cerrada a partir de 2 evaluaciones de calcular() — no hace falta
+# iterar ni depender de numpy/scipy (el ejecutable se compila sin ellos).
+# ──────────────────────────────────────────────────────────────────────────────
+
+def buscar_objetivo(datos: dict, pcts_actuales: list[float], idx_variable: int,
+                    bloqueados_idx: set[int], humedad_final_grupo: float,
+                    factor_heredado: float, clave_nutriente: str,
+                    valor_deseado: float) -> dict:
+    """
+    Qué % necesita tomar `pcts_actuales[idx_variable]` (rebalanceando el
+    resto del mismo grupo, igual que rebalancear_grupo) para que el aporte
+    de ese grupo a `clave_nutriente` EN LA RAÍZ sea exactamente
+    `valor_deseado`. `factor_heredado`: ver _nodo_arbol — el producto de
+    factor de concentración × proporción de todos los ancestros, para
+    escalar el aporte local del grupo al total de la raíz.
+
+    Retorna:
+      {"pct": float,                  # el % resuelto, SIN recortar — puede
+                                       # venir negativo o > 100
+       "pcts_resultantes": [float,..] # el grupo completo tras rebalancear con ese %
+       "factible": bool,              # pct y TODOS los pcts_resultantes libres
+                                       # quedan en [0, 100]
+       "mensaje": str | None}         # motivo si no es factible, o si no se
+                                       # pudo resolver en absoluto (pct=None)
+    """
+    def _raw_y_humedad(p_k: float) -> tuple[float, float] | None:
+        pcts_prueba, _ = _rebalancear_pcts(pcts_actuales, idx_variable, p_k,
+                                           bloqueados_idx, clamp=False)
+        calc = calcular(datos, pcts_prueba, humedad_final_grupo)
+        if calc["factor"] is None:
+            return None
+        total_local = calc["totales"].get(clave_nutriente, 0.0)
+        raw = total_local / calc["factor"]
+        return raw, calc["humedad_ponderada"]
+
+    m0 = _raw_y_humedad(0.0)
+    m1 = _raw_y_humedad(1.0)
+    if m0 is None or m1 is None:
+        return {"pct": None, "pcts_resultantes": None, "factible": False,
+               "mensaje": "No se pudo evaluar la receta en los puntos de muestreo "
+                          "(revisa la humedad final)."}
+    (r0, h0), (r1, h1) = m0, m1
+    pend_raw = r1 - r0            # Δraw por punto porcentual de p_k
+    pend_hum = h1 - h0            # Δhumedad_ponderada por punto porcentual de p_k
+
+    def _factible(pcts_resultantes: list[float]) -> bool:
+        libres = [i for i in range(len(pcts_actuales))
+                 if i != idx_variable and i not in bloqueados_idx]
+        return all(-1e-6 <= pcts_resultantes[i] <= 100.0 + 1e-6
+                  for i in [idx_variable, *libres])
+
+    candidatos: list[float] = []
+
+    # Régimen sin merma (factor=1): target = factor_heredado * (r0 + pend_raw*p_k)
+    if abs(pend_raw) > 1e-12 and factor_heredado:
+        p_sin_merma = (valor_deseado / factor_heredado - r0) / pend_raw
+        hum_en_p = h0 + pend_hum * p_sin_merma
+        if hum_en_p <= humedad_final_grupo + 1e-9:
+            candidatos.append(p_sin_merma)
+
+    # Régimen con merma: target = factor_heredado * raw(p_k) / (1 - merma(p_k)),
+    # merma(p_k) = hum(p_k) - humedad_final_grupo. Despejando p_k (ver nota del
+    # módulo para el álgebra completa):
+    denom = -valor_deseado * pend_hum - factor_heredado * pend_raw
+    if abs(denom) > 1e-12:
+        numer = (factor_heredado * r0 - valor_deseado
+                 + valor_deseado * h0 - valor_deseado * humedad_final_grupo)
+        p_con_merma = numer / denom
+        hum_en_p = h0 + pend_hum * p_con_merma
+        merma_en_p = hum_en_p - humedad_final_grupo
+        if hum_en_p > humedad_final_grupo - 1e-9 and merma_en_p < 1.0 - 1e-9:
+            candidatos.append(p_con_merma)
+
+    if not candidatos:
+        return {"pct": None, "pcts_resultantes": None, "factible": False,
+               "mensaje": ("Este nutriente no responde a cambios en el componente "
+                          "elegido (su coeficiente es cero), o la ecuación no tiene "
+                          "solución consistente con la receta actual.")}
+
+    # Si ambos regímenes dieran una solución consistente (caso límite, en el
+    # propio quiebre), cualquiera coincide — se toma la primera encontrada.
+    pct = candidatos[0]
+    pcts_resultantes, _ = _rebalancear_pcts(pcts_actuales, idx_variable, pct,
+                                            bloqueados_idx, clamp=False)
+    factible = _factible(pcts_resultantes)
+    mensaje = None
+    if not factible:
+        mensaje = ("No es posible alcanzar este valor nutricional modificando "
+                  "únicamente este ingrediente (requiere proporciones negativas).")
+    return {"pct": pct, "pcts_resultantes": pcts_resultantes,
+           "factible": factible, "mensaje": mensaje}

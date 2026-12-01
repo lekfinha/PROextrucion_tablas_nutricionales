@@ -82,6 +82,12 @@ class Ingrediente(Base):
     # ── Desglose de Carbohidratos ─────────────────────────────────────────────
     carbohidratos_disp_g: Mapped[float] = mapped_column(Float, default=0.0)
     azucares_totales_g: Mapped[float] = mapped_column(Float, default=0.0)
+    # ¿El azúcar de este ingrediente es un endulzante agregado a la mezcla
+    # (sacarosa, jarabes, dextrosa...) o es intrínseco de una materia prima
+    # natural (puré/jugo de fruta...)? Un mismo ingrediente es siempre
+    # enteramente uno u otro — no se declara en gramos aparte, se deriva de
+    # este flag (ver Ingrediente.azucares_anadidos_g).
+    es_azucar_anadido: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     sorbitol_g: Mapped[float] = mapped_column(Float, default=0.0)
     maltitol_g: Mapped[float] = mapped_column(Float, default=0.0)
 
@@ -104,6 +110,11 @@ class Ingrediente(Base):
     @property
     def id_unico(self) -> str:
         return f"{self.nombre} - {self.fabricante}"
+
+    @property
+    def azucares_anadidos_g(self) -> float:
+        """Azúcares añadidos por 100g — todo o nada: ver es_azucar_anadido."""
+        return self.azucares_totales_g if self.es_azucar_anadido else 0.0
 
     def __repr__(self) -> str:
         return f"<Ingrediente '{self.nombre}' ({self.fabricante})>"

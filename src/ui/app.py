@@ -5,24 +5,26 @@ Usa el modelo unificado Producto: no hay distinción entre producto
 intermedio y terminado, cualquiera puede etiquetarse o componer a otro.
 """
 import re
+from collections import Counter
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, simpledialog
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.exc import IntegrityError
 from src.database import engine
 from src.models.ingrediente import Ingrediente
 from src.models.producto import (Producto, RecetaIngrediente, RecetaProducto,
-                                  CostoOperativo, NUTRIENTES, ETIQUETAS_NUTRIENTES)
+                                  CostoOperativo, NUTRIENTES, ETIQUETAS_NUTRIENTES,
+                                  TIPOS_ALIMENTO, clonar_version)
 from src.models.micronutriente import (Micronutriente, ProductoMicronutriente,
                                         IngredienteMicronutriente)
-from src.normativas import calcular_sellos, listar_normativas
+from src.normativas import calcular_sellos, listar_normativas, validar_alimento_infantil
 from src.etiquetado import (consolidar_etiquetado, DECLARABLES, SIN_CODES,
                             REQUERIMIENTOS, CODIGOS_FENILALANINA,
                             TIPO_ALERGENO, TIPO_COLORANTE, TIPO_EDULCORANTE,
                             TIPO_POLIALCOHOL, TIPO_ADVERTENCIA, TIPO_TRAZA)
 from src.utils.redondeo import redondear_minsal
 from src.utils.matriz_nutricional import (construir_arbol_matriz, rebalancear_grupo,
-                                          _receta_directa)
+                                          buscar_objetivo, cargar_datos, _receta_directa)
 from src.ui.matriz_widget import MatrizNutricional
 
 # ── Paleta y fuentes ───────────────────────────────────────────────────────────
@@ -79,6 +81,7 @@ class AppNutricion(tk.Tk):
         self._declarable_vars: dict[str, tk.BooleanVar] = {}
         self._req_vars: dict[str, tk.BooleanVar] = {}
         self._cafeina_var = tk.BooleanVar(value=False)
+        self._azucar_anadido_var = tk.BooleanVar(value=False)
         # Entries de micronutrientes del ingrediente: {micronutriente_id: Entry}
         self._entries_micro: dict[int, tk.Entry] = {}
         self._nombres_micro: dict[int, str] = {}
@@ -210,12 +213,46 @@ class AppNutricion(tk.Tk):
             for ing in s.query(Ingrediente).order_by(Ingrediente.nombre).all():
                 opciones[f"{self.BADGE_ING} {ing.id_unico}"] = (
                     "ingrediente", ing.id, ing.id_unico)
-            for p in s.query(Producto).order_by(Producto.nombre).all():
+            productos = s.query(Producto).order_by(Producto.nombre).all()
+            # Si una familia tiene más de una versión, el nombre solo no basta
+            # para distinguirlas (ej. v1 "Extrusión" vs el clon, que ya lleva
+            # la etiqueta en el nombre) — se marca TODA la familia por igual.
+            conteo_familia = Counter(p.familia_id for p in productos)
+            for p in productos:
                 if p.id == excluir_prod_id:
                     continue
-                opciones[f"{self.BADGE_PROD} {p.nombre}"] = (
+                etiqueta = p.nombre
+                if conteo_familia[p.familia_id] > 1 and p.etiqueta_version not in p.nombre:
+                    etiqueta = f"{p.nombre} [{p.etiqueta_version}]"
+                opciones[f"{self.BADGE_PROD} {etiqueta}"] = (
                     "producto", p.id, p.nombre)
         return opciones
+
+    def _construir_selector_version(self, parent, s, p, on_cambiar):
+        """
+        Si `p` pertenece a una familia con más de una versión, dibuja un
+        combo "Versión: vN (nota)" con todas ellas. Al elegir otra, llama
+        on_cambiar(id_elegido). No dibuja nada si `p` es la única versión.
+        """
+        familia = (s.query(Producto).filter_by(familia_id=p.familia_id)
+                  .order_by(Producto.version_numero).all())
+        if len(familia) <= 1:
+            return None
+        etiquetas = {m.etiqueta_version: m.id for m in familia}
+        fila = tk.Frame(parent, bg=COLOR_BG)
+        fila.pack(anchor="w", padx=15, pady=(4, 0))
+        tk.Label(fila, text="Versión:", font=FONT_NORMAL, bg=COLOR_BG).pack(side="left")
+        var = tk.StringVar(value=p.etiqueta_version)
+        combo = ttk.Combobox(fila, textvariable=var, values=list(etiquetas),
+                             width=32, font=FONT_NORMAL, state="readonly")
+        combo.pack(side="left", padx=(6, 0))
+
+        def _cambio(_event):
+            nuevo_id = etiquetas[var.get()]
+            if nuevo_id != p.id:
+                on_cambiar(nuevo_id)
+        combo.bind("<<ComboboxSelected>>", _cambio)
+        return fila
 
     def _selectinload_completo(self):
         """Carga eager completa para calcular tabla nutricional recursiva."""
@@ -474,7 +511,8 @@ class AppNutricion(tk.Tk):
                                       micronutrientes=None,
                                       descriptores=None,
                                       caducidad_info=None,
-                                      ficha=None):
+                                      ficha=None,
+                                      tipo_alimento="adulto"):
         top = tk.Toplevel(self)
         top.title(titulo_ventana)
         top.geometry("740x900")
@@ -501,6 +539,27 @@ class AppNutricion(tk.Tk):
             crit_txt += f"  ⚠️ (auto-detección sugiere {'Sí' if critico_auto else 'No'})"
         info_negocio = f"Crítico: {crit_txt}  |  Costo final: ${costo_kg:,.2f} /kg"
         tk.Label(cuerpo, text=info_negocio, font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#555555").pack()
+
+        # ── Validación normativa por tipo de alimento ──
+        if tipo_alimento == "infantil":
+            tk.Frame(cuerpo, bg="#BDBDBD", height=1).pack(fill="x", padx=20, pady=4)
+            frame_inf = tk.Frame(cuerpo, bg=COLOR_BG)
+            frame_inf.pack(fill="x", padx=15, pady=(0, 4))
+            tk.Label(frame_inf,
+                     text="🍼 Validación Normativa — Alimentos Infantiles (D.S. 977/1996, Título XXVIII):",
+                     font=FONT_BOLD, bg=COLOR_BG, fg=COLOR_ACENTO, wraplength=680,
+                     justify="left").pack(anchor="w")
+            for chk in validar_alimento_infantil(tabla_100g, ficha):
+                color = COLOR_PELIGRO if chk["nivel"] == "alerta" else COLOR_EXITO
+                icono = "⚠️" if chk["nivel"] == "alerta" else "✓"
+                tk.Label(frame_inf, text=f"  {icono} {chk['mensaje']}", font=FONT_NORMAL,
+                         bg=COLOR_BG, fg=color, wraplength=680,
+                         justify="left").pack(anchor="w")
+        elif tipo_alimento == "mascotas":
+            tk.Frame(cuerpo, bg="#BDBDBD", height=1).pack(fill="x", padx=20, pady=4)
+            tk.Label(cuerpo,
+                     text="🐾 Validación normativa para alimentación animal: disponible en una versión futura.",
+                     font=FONT_NORMAL, bg=COLOR_BG, fg=COLOR_ACENTO).pack(pady=(2, 4))
 
         # ── Caducidad en cascada (semanas) + desglose navegable ──
         if caducidad_info:
@@ -915,6 +974,8 @@ class AppNutricion(tk.Tk):
                 tk.Label(self.container, text=p.descripcion, font=FONT_PEQUEÑA, bg=COLOR_BG,
                         fg="#757575", wraplength=640,
                         justify="left").pack(anchor="w", padx=15, pady=(2, 0))
+            self._construir_selector_version(
+                self.container, s, p, lambda nid: self.mostrar_detalle_producto(nid))
 
             self._separador(self.container)
             outer, cuerpo, _ = self._crear_scroll_frame(self.container)
@@ -925,6 +986,7 @@ class AppNutricion(tk.Tk):
             lf.pack(fill="x", padx=5, pady=5)
             vida_util = p.semanas_caducidad_efectiva()
             info = [
+                ("Tipo de alimento",   TIPOS_ALIMENTO.get(p.tipo_alimento, p.tipo_alimento)),
                 ("Crítico",            "Sí" if p.critico else "No"),
                 ("Humedad final",      f"{p.humedad_final * 100:.2f}%"),
                 ("Porción",            f"{p.porcion_g:g} g"),
@@ -1000,6 +1062,7 @@ class AppNutricion(tk.Tk):
         self.limpiar_pantalla()
         self._critico_var = tk.BooleanVar(value=False)
         self._cafeina_var = tk.BooleanVar(value=False)
+        self._azucar_anadido_var = tk.BooleanVar(value=False)
         titulos = {
             "crear_nuevo":           "Nuevo Ingrediente",
             "crear_desde_existente": "Clonar Ingrediente",
@@ -1053,6 +1116,16 @@ class AppNutricion(tk.Tk):
             entry = tk.Entry(row, font=FONT_NORMAL, relief="solid", bd=1)
             entry.pack(side="right", expand=True, fill="x")
             self.entries[key] = entry
+            if key == "azucares_totales_g":
+                row_az = tk.Frame(tab1, bg=COLOR_BG)
+                row_az.pack(fill="x", pady=(0, 3), padx=4)
+                tk.Checkbutton(row_az,
+                               text="      Es azúcar añadido (endulzante agregado a la "
+                                    "mezcla, no intrínseco de fruta/jugo natural)",
+                               variable=self._azucar_anadido_var,
+                               font=FONT_PEQUEÑA, bg=COLOR_BG, fg=COLOR_TEXTO,
+                               selectcolor="#FFFFFF", activebackground=COLOR_BG
+                               ).pack(anchor="w")
 
         # Trazabilidad: fecha de ingreso de la ficha, PDF y vida útil
         self._separador(tab1)
@@ -1264,6 +1337,7 @@ class AppNutricion(tk.Tk):
             if ing is None:
                 return
             self._critico_var.set(ing.critico)
+            self._azucar_anadido_var.set(bool(ing.es_azucar_anadido))
             for key, entry in self.entries.items():
                 valor = getattr(ing, key)
                 if key in self._campos_en_fraccion:
@@ -1357,6 +1431,7 @@ class AppNutricion(tk.Tk):
                     valor = valor / 100.0
                 datos[key] = valor
             datos["critico"] = self._critico_var.get()
+            datos["es_azucar_anadido"] = self._azucar_anadido_var.get()
 
             # Trazabilidad
             fv_str = self._e_fecha_ingreso.get().strip()
@@ -1434,6 +1509,8 @@ class AppNutricion(tk.Tk):
         self._prod_recetas_anidadas_editadas: set[int] = set()
         self._critico_var = tk.BooleanVar(value=False)
         self._vendible_var = tk.BooleanVar(value=True)
+        self._tipo_alimento_var = tk.StringVar(value="adulto")
+        self._tipo_alimento_anterior = "adulto"
 
         titulo = "Nuevo Producto" if modo == 'crear' else "Editar Producto"
 
@@ -1441,10 +1518,20 @@ class AppNutricion(tk.Tk):
         # producto, no al listado — es el patrón de edición in-place.
         volver = (self.mostrar_menu_principal if modo == 'crear'
                  else lambda: self.mostrar_detalle_producto(prod_id))
-        self._cabecera(
-            titulo, volver,
-            [("💾  Guardar Producto", lambda: self._guardar_producto(modo, prod_id),
-              {"color_bg": COLOR_EXITO, "color_fg": "white", "ancho": 22})])
+        acciones = [("💾  Guardar Producto", lambda: self._guardar_producto(modo, prod_id),
+                    {"color_bg": COLOR_EXITO, "color_fg": "white", "ancho": 22})]
+        if modo == 'editar':
+            acciones.append(
+                ("🔀 Guardar como nueva versión",
+                 lambda: self._prod_guardar_como_nueva_version(prod_id),
+                 {"color_bg": COLOR_ACENTO, "color_fg": "white", "ancho": 26}))
+        self._cabecera(titulo, volver, acciones)
+        if modo == 'editar':
+            with Session(engine) as s:
+                p_actual = s.get(Producto, prod_id)
+                self._construir_selector_version(
+                    self.container, s, p_actual,
+                    lambda nid: self.mostrar_formulario_producto("editar", nid))
         self._separador(self.container)
 
         outer, frame_form, _ = self._crear_scroll_frame(self.container)
@@ -1502,6 +1589,19 @@ class AppNutricion(tk.Tk):
                        font=FONT_BOLD, bg=COLOR_BG, fg=COLOR_TEXTO,
                        selectcolor="#FFFFFF", activebackground=COLOR_BG).pack(side="left")
 
+        # Tipo de alimento — habilita las validaciones normativas infantiles
+        # en la Tabla Nutricional (D.S. 977/1996, Título XXVIII).
+        row_tipo = tk.Frame(lf1, bg=COLOR_BG)
+        row_tipo.pack(fill="x", padx=8, pady=3)
+        tk.Label(row_tipo, text="Tipo de alimento:", font=FONT_NORMAL, bg=COLOR_BG,
+                 width=28, anchor="w").pack(side="left")
+        for valor, etiqueta in TIPOS_ALIMENTO.items():
+            tk.Radiobutton(row_tipo, text=etiqueta, variable=self._tipo_alimento_var,
+                           value=valor, font=FONT_NORMAL, bg=COLOR_BG, fg=COLOR_TEXTO,
+                           selectcolor="#FFFFFF", activebackground=COLOR_BG,
+                           command=self._prod_tipo_alimento_cambiado
+                           ).pack(side="left", padx=(0, 10))
+
         # ── Sección 2: Receta unificada (Ingredientes y/o Productos) ──
         self._prod_opciones = self._opciones_componentes(
             excluir_prod_id=prod_id if modo == 'editar' else None)
@@ -1557,6 +1657,7 @@ class AppNutricion(tk.Tk):
         self._prod_matriz_expandidos: set[tuple[str, ...]] = set()
         self._prod_matriz_bloqueados: set[tuple[str, ...]] = set()
         self._prod_matriz_ultimo: dict | None = None
+        self._prod_matriz_filas: dict[str, str] = {}
         self._prod_matriz = MatrizNutricional(
             lf_m, on_toggle=self._prod_toggle_matriz,
             on_editar_pct=self._prod_editar_pct_matriz,
@@ -1565,6 +1666,52 @@ class AppNutricion(tk.Tk):
         # La humedad final entra en el cálculo de la merma: refrescar al tipear.
         self._prod_entries["humedad_final"].bind(
             "<KeyRelease>", lambda e: self._prod_actualizar_matriz())
+
+        # ── Sección 2c: Buscar Objetivo (Goal Seek de una variable) ──
+        lf_gs = tk.LabelFrame(frame_form, text=" 🎯 Buscar Objetivo (Goal Seek) ",
+                              bg=COLOR_BG, font=FONT_NORMAL, fg=COLOR_TEXTO)
+        lf_gs.pack(fill="x", padx=5, pady=5)
+        tk.Label(lf_gs,
+                 text=("Calcula el % exacto que necesita UN componente visible de la "
+                       "matriz para que un nutriente alcance un valor dado, rebalanceando "
+                       "el resto de su mismo grupo (usa el 🔒 de la matriz para excluir otros)."),
+                 font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575", wraplength=680,
+                 justify="left").pack(anchor="w", padx=8, pady=(6, 4))
+
+        fila_gs1 = tk.Frame(lf_gs, bg=COLOR_BG)
+        fila_gs1.pack(fill="x", padx=8, pady=2)
+        tk.Label(fila_gs1, text="Nutriente objetivo:", font=FONT_PEQUEÑA, bg=COLOR_BG,
+                width=18, anchor="w").pack(side="left")
+        self._prod_gs_combo_nutriente = ttk.Combobox(fila_gs1, state="readonly",
+                                                      width=26, font=FONT_NORMAL)
+        self._prod_gs_combo_nutriente.pack(side="left", padx=4)
+        tk.Label(fila_gs1, text="Valor deseado (/100g):", font=FONT_PEQUEÑA,
+                bg=COLOR_BG).pack(side="left", padx=(12, 4))
+        self._prod_gs_e_valor = tk.Entry(fila_gs1, font=FONT_NORMAL, width=10,
+                                         relief="solid", bd=1)
+        self._prod_gs_e_valor.pack(side="left")
+
+        fila_gs2 = tk.Frame(lf_gs, bg=COLOR_BG)
+        fila_gs2.pack(fill="x", padx=8, pady=2)
+        tk.Label(fila_gs2, text="Componente variable:", font=FONT_PEQUEÑA, bg=COLOR_BG,
+                width=18, anchor="w").pack(side="left")
+        self._prod_gs_combo_variable = ttk.Combobox(fila_gs2, state="readonly",
+                                                     width=26, font=FONT_NORMAL)
+        self._prod_gs_combo_variable.pack(side="left", padx=4)
+        self._boton(fila_gs2, "🎯 Calcular", self._prod_calcular_objetivo,
+                    color_bg=COLOR_ACENTO, color_fg="white", ancho=13).pack(side="left", padx=(12, 4))
+        self._prod_gs_btn_aplicar = self._boton(
+            fila_gs2, "✓ Aplicar", self._prod_aplicar_objetivo,
+            color_bg=COLOR_EXITO, color_fg="white", ancho=11)
+        self._prod_gs_btn_aplicar.pack(side="left", padx=4)
+        self._prod_gs_btn_aplicar.config(state="disabled")
+
+        self._prod_gs_lbl_resultado = tk.Label(lf_gs, text="", font=FONT_NORMAL, bg=COLOR_BG,
+                                               wraplength=680, justify="left")
+        self._prod_gs_lbl_resultado.pack(anchor="w", padx=8, pady=(2, 8))
+        # {"ruta", "pct_local", "factor_herencia"} del último cálculo factible,
+        # a la espera de que se confirme con "Aplicar".
+        self._prod_gs_pendiente: dict | None = None
 
         # ── Sección 3: Cascada de costos ──
         lf3 = tk.LabelFrame(frame_form, text=" Costos Operativos (cascada secuencial) ",
@@ -1677,12 +1824,15 @@ class AppNutricion(tk.Tk):
                                            self._prod_matriz_bloqueados,
                                            self._prod_recetas_anidadas)
             self._prod_matriz.actualizar(m)
-            # Guardado para que la edición de % efectivo pueda ubicar la hoja
-            # por su ruta sin tener que recalcular el árbol de nuevo.
+            # Guardado para que la edición de % efectivo y el Goal Seek puedan
+            # ubicar cualquier hoja por su ruta sin recalcular el árbol de nuevo.
             self._prod_matriz_ultimo = {h["ruta"]: h for h in m["hojas"]}
+            self._prod_matriz_filas = {f["clave"]: f["etiqueta"] for f in m["filas"]}
         except Exception as exc:
             self._prod_matriz.mostrar_mensaje(f"No se pudo calcular la matriz: {exc}")
             self._prod_matriz_ultimo = None
+            self._prod_matriz_filas = {}
+        self._prod_refrescar_opciones_objetivo()
 
     def _prod_toggle_matriz(self, ruta):
         """Doble clic en un encabezado de la matriz: expande o colapsa esa columna."""
@@ -1753,11 +1903,7 @@ class AppNutricion(tk.Tk):
             return
 
         nuevo_pct_local = nuevo_efectivo / hoja["factor_herencia"]
-        bloqueados_idx = set()
-        for i, comp in enumerate(grupo):
-            ruta_hermano = ruta[:-1] + (f"{comp['tipo']}:{comp['id']}",)
-            if ruta_hermano in self._prod_matriz_bloqueados:
-                bloqueados_idx.add(i)
+        bloqueados_idx = self._prod_bloqueados_idx_de(ruta, grupo)
         err = rebalancear_grupo(grupo, idx, nuevo_pct_local, bloqueados_idx)
         if err:
             messagebox.showerror("No se pudo rebalancear", err)
@@ -1770,6 +1916,145 @@ class AppNutricion(tk.Tk):
             tipo_padre, id_padre_str = ruta[-2].split(":")
             self._prod_recetas_anidadas_editadas.add(int(id_padre_str))
             self._prod_actualizar_matriz()
+
+    def _prod_bloqueados_idx_de(self, ruta, grupo):
+        """Índices de `grupo` cuyas rutas hermanas están marcadas con 🔒 en la matriz."""
+        bloqueados_idx = set()
+        for i, comp in enumerate(grupo):
+            ruta_hermano = ruta[:-1] + (f"{comp['tipo']}:{comp['id']}",)
+            if ruta_hermano in self._prod_matriz_bloqueados:
+                bloqueados_idx.add(i)
+        return bloqueados_idx
+
+    def _prod_humedad_final_de_grupo(self, ruta):
+        """
+        Humedad final del nivel inmediato al que pertenece una hoja: la de
+        este mismo formulario si es un componente directo, o la (ya
+        guardada en BD) del sub-producto padre si la hoja viene de una rama
+        expandida — esa humedad no se edita desde aquí.
+        """
+        if len(ruta) == 1:
+            h_str = self._prod_entries["humedad_final"].get().strip().replace(",", ".")
+            return float(h_str) / 100.0 if h_str else 0.0
+        _, id_padre_str = ruta[-2].split(":")
+        with Session(engine) as s:
+            padre = s.get(Producto, int(id_padre_str))
+            return padre.humedad_final if padre else 0.0
+
+    def _prod_refrescar_opciones_objetivo(self):
+        """Repuebla los combos de Goal Seek con lo que la matriz muestra ahora mismo."""
+        if not hasattr(self, "_prod_gs_combo_nutriente"):
+            return   # la sección aún no se construyó (primera pasada del formulario)
+
+        etiquetas = getattr(self, "_prod_matriz_filas", {}) or {}
+        opciones_nut = sorted(etiquetas.items(), key=lambda kv: kv[1])
+        self._prod_gs_combo_nutriente["values"] = [etq for _, etq in opciones_nut]
+        self._prod_gs_nutriente_por_etiqueta = {etq: clave for clave, etq in opciones_nut}
+
+        hojas = [h for h in (self._prod_matriz_ultimo or {}).values()
+                if not h.get("error") and h.get("pct_efectivo") is not None]
+        conteo = {}
+        for h in hojas:
+            conteo[h["nombre"]] = conteo.get(h["nombre"], 0) + 1
+        opciones_var, mapa_var = [], {}
+        for h in hojas:
+            # Dos hojas distintas pueden compartir nombre si vienen de ramas
+            # distintas (ej. "Azúcar" en dos sub-productos): se desambiguan
+            # solo cuando hace falta, con su % efectivo actual.
+            texto = (h["nombre"] if conteo[h["nombre"]] == 1
+                    else f"{h['nombre']}  [{h['pct_efectivo']:.1f}% ef.]")
+            opciones_var.append(texto)
+            mapa_var[texto] = h["ruta"]
+        self._prod_gs_combo_variable["values"] = opciones_var
+        self._prod_gs_rutas_por_etiqueta = mapa_var
+
+    def _prod_calcular_objetivo(self):
+        """Botón 'Calcular' del Goal Seek: resuelve el % exacto, sin aplicarlo aún."""
+        self._prod_gs_pendiente = None
+        self._prod_gs_btn_aplicar.config(state="disabled")
+
+        etiqueta_nut = self._prod_gs_combo_nutriente.get()
+        etiqueta_var = self._prod_gs_combo_variable.get()
+        valor_str = self._prod_gs_e_valor.get().strip().replace(",", ".")
+        if not etiqueta_nut or not etiqueta_var:
+            messagebox.showerror("Error", "Selecciona el nutriente objetivo y el componente variable.")
+            return
+        try:
+            valor_deseado = float(valor_str)
+        except ValueError:
+            messagebox.showerror("Error", "Ingresa un valor deseado numérico.")
+            return
+
+        clave_nutriente = self._prod_gs_nutriente_por_etiqueta[etiqueta_nut]
+        ruta = self._prod_gs_rutas_por_etiqueta[etiqueta_var]
+        hoja = (self._prod_matriz_ultimo or {}).get(ruta)
+        grupo, idx = self._prod_grupo_de(ruta) if hoja else (None, None)
+        if hoja is None or grupo is None or idx is None or not hoja.get("factor_heredado"):
+            self._prod_gs_lbl_resultado.config(
+                text="⚠️ No se pudo ubicar la receta de este componente.", fg=COLOR_PELIGRO)
+            return
+
+        bloqueados_idx = self._prod_bloqueados_idx_de(ruta, grupo)
+        humedad_final_grupo = self._prod_humedad_final_de_grupo(ruta)
+        componentes_grupo = [{"tipo": c["tipo"], "id": c["id"],
+                              "nombre": c["nombre"], "pct": c["pct"]} for c in grupo]
+        with Session(engine) as s:
+            datos_grupo = cargar_datos(s, componentes_grupo)
+        pcts_actuales = [c["pct"] for c in grupo]
+
+        # El valor deseado es el TOTAL DEL PRODUCTO, no solo lo que aporta
+        # este grupo — hay que descontar lo que YA aportan las demás ramas
+        # visibles (ej. Jarabe, si la variable está dentro de Extrusión) para
+        # pedirle al grupo exactamente lo que le falta al total.
+        todas_las_hojas = (self._prod_matriz_ultimo or {}).values()
+        prefijo_grupo = ruta[:-1]
+        aporte_grupo_actual = sum(
+            h["valores"].get(clave_nutriente, 0.0) for h in todas_las_hojas
+            if h["ruta"][:-1] == prefijo_grupo and not h.get("error"))
+        total_actual = sum(h["valores"].get(clave_nutriente, 0.0)
+                          for h in todas_las_hojas if not h.get("error"))
+        aporte_resto = total_actual - aporte_grupo_actual
+        valor_deseado_grupo = valor_deseado - aporte_resto
+
+        r = buscar_objetivo(datos_grupo, pcts_actuales, idx, bloqueados_idx,
+                            humedad_final_grupo, hoja["factor_heredado"],
+                            clave_nutriente, valor_deseado_grupo)
+
+        nombre_var = grupo[idx]["nombre"]
+        if r["pct"] is None:
+            self._prod_gs_lbl_resultado.config(text=f"⚠️ {r['mensaje']}", fg=COLOR_PELIGRO)
+            return
+
+        if r["factible"]:
+            self._prod_gs_lbl_resultado.config(
+                text=(f"✅ '{nombre_var}' debe pasar a {r['pct']:.2f}% dentro de su receta "
+                     "(el resto de ese grupo se reescala proporcionalmente). "
+                     "Presiona Aplicar para confirmar."),
+                fg=COLOR_EXITO)
+            self._prod_gs_pendiente = {"ruta": ruta, "pct_local": r["pct"],
+                                       "factor_herencia": hoja["factor_herencia"]}
+            self._prod_gs_btn_aplicar.config(state="normal")
+        else:
+            fuera_de_rango = ", ".join(
+                f"{grupo[i]['nombre']}: {p:.2f}%" for i, p in enumerate(r["pcts_resultantes"])
+                if p < -1e-6 or p > 100.0 + 1e-6)
+            texto = f"⚠️ {r['mensaje']}\nValor calculado para '{nombre_var}': {r['pct']:.2f}%"
+            if fuera_de_rango:
+                texto += f"  ·  también fuera de rango: {fuera_de_rango}"
+            self._prod_gs_lbl_resultado.config(text=texto, fg=COLOR_PELIGRO)
+
+    def _prod_aplicar_objetivo(self):
+        """Botón 'Aplicar' del Goal Seek: confirma el último cálculo factible."""
+        if not self._prod_gs_pendiente:
+            return
+        ruta = self._prod_gs_pendiente["ruta"]
+        pct_efectivo = (self._prod_gs_pendiente["pct_local"]
+                        * self._prod_gs_pendiente["factor_herencia"])
+        self._prod_editar_pct_matriz(ruta, str(pct_efectivo))
+        self._prod_gs_lbl_resultado.config(
+            text="✅ Aplicado — revisa la matriz y la receta.", fg=COLOR_EXITO)
+        self._prod_gs_pendiente = None
+        self._prod_gs_btn_aplicar.config(state="disabled")
 
     def _prod_agregar_comp(self):
         etiqueta = self._prod_combo_comp.get().strip()
@@ -1852,6 +2137,8 @@ class AppNutricion(tk.Tk):
             self._prod_entries["humedad_final"].insert(0, str(round(p.humedad_final * 100.0, 6)))
             self._critico_var.set(p.critico)
             self._vendible_var.set(p.es_vendible)
+            self._tipo_alimento_var.set(p.tipo_alimento)
+            self._tipo_alimento_anterior = p.tipo_alimento
             for campo in ("porcion_g", "gramaje_g"):
                 self._prod_entries[campo].delete(0, tk.END)
                 self._prod_entries[campo].insert(0, str(getattr(p, campo)))
@@ -1885,75 +2172,208 @@ class AppNutricion(tk.Tk):
         self._prod_refrescar_tree_receta()
         self._prod_refrescar_tree_costos()
 
-    def _prod_confirmar_recetas_compartidas(self, prod_id) -> bool:
+    def _prod_profundidad_de(self, sub_id) -> int:
+        """Largo de la ruta de un sub-producto expandido en la matriz — para
+        clonar de adentro hacia afuera (hijos antes que padres)."""
+        clave = f"producto:{sub_id}"
+        for ruta in self._prod_matriz_expandidos:
+            if ruta and ruta[-1] == clave:
+                return len(ruta)
+        return 1
+
+    def _prod_elegir_modo_guardado_anidadas(self, prod_id) -> dict | None:
         """
-        Si alguna receta anidada editada (sub-producto expandido y modificado
-        en la matriz) es usada por OTROS productos además de este, pide
-        confirmación antes de guardar — guardar la cambia para todos ellos.
-        Retorna False si el usuario cancela.
+        Si hay recetas anidadas editadas (sub-productos expandidos y
+        modificados en la matriz), pide por cada uno: ¿clonar como nueva
+        versión (no toca a nadie más, es la opción por defecto) o modificar
+        la receta existente (afecta a todos los productos que la usan,
+        incluyendo éste)? Retorna {sub_id: {"modo","nota"}} — {} si no había
+        nada que decidir, None si el usuario cancela.
         """
         if not self._prod_recetas_anidadas_editadas:
-            return True
+            return {}
+
+        ventana = tk.Toplevel(self)
+        ventana.title("Guardar cambios en sub-productos")
+        ventana.config(bg=COLOR_BG)
+        ventana.transient(self)
+        ventana.grab_set()
+
+        tk.Label(ventana,
+                 text=("Modificaste la receta interna de estos sub-productos al "
+                       "editar la matriz expandida. Elige qué hacer con cada uno:"),
+                 font=FONT_NORMAL, bg=COLOR_BG, wraplength=600,
+                 justify="left").pack(anchor="w", padx=15, pady=(14, 8))
+
+        variables: dict[int, tk.StringVar] = {}
+        entries_nota: dict[int, tk.Entry] = {}
         with Session(engine) as s:
             for sub_id in self._prod_recetas_anidadas_editadas:
+                sub = s.get(Producto, sub_id)
+                nombre_sub = sub.nombre if sub else f"#{sub_id}"
                 otros = (s.query(RecetaProducto.padre_id)
                          .filter(RecetaProducto.hijo_id == sub_id,
                                 RecetaProducto.padre_id != prod_id)
-                         .distinct().all())
-                if not otros:
-                    continue
-                sub = s.get(Producto, sub_id)
-                nombre_sub = sub.nombre if sub else f"#{sub_id}"
-                if not messagebox.askyesno(
-                        "Receta compartida",
-                        f"'{nombre_sub}' también se usa en {len(otros)} producto(s) más.\n"
-                        "Guardar cambiará su receta para todos ellos.\n\n¿Continuar?"):
-                    return False
-        return True
+                         .distinct().count())
+
+                marco = tk.LabelFrame(ventana, text=f" {nombre_sub} ", bg=COLOR_BG,
+                                     font=FONT_BOLD, fg=COLOR_TEXTO)
+                marco.pack(fill="x", padx=15, pady=5)
+                if otros:
+                    tk.Label(marco, text=f"⚠️ también se usa en {otros} producto(s) más.",
+                            font=FONT_PEQUEÑA, bg=COLOR_BG, fg=COLOR_WARN
+                            ).pack(anchor="w", padx=8, pady=(4, 0))
+
+                var = tk.StringVar(value="clonar")
+                variables[sub_id] = var
+                tk.Radiobutton(marco, text="Clonar como nueva versión (no afecta a nadie más)",
+                              variable=var, value="clonar", font=FONT_NORMAL, bg=COLOR_BG,
+                              selectcolor="#FFFFFF", activebackground=COLOR_BG
+                              ).pack(anchor="w", padx=8)
+                tk.Radiobutton(marco,
+                              text="Modificar la receta existente (afecta a TODOS los que la usan)",
+                              variable=var, value="modificar", font=FONT_NORMAL, bg=COLOR_BG,
+                              selectcolor="#FFFFFF", activebackground=COLOR_BG
+                              ).pack(anchor="w", padx=8)
+
+                fila_nota = tk.Frame(marco, bg=COLOR_BG)
+                fila_nota.pack(fill="x", padx=8, pady=(2, 6))
+                tk.Label(fila_nota, text="Nota de la versión (opcional):",
+                        font=FONT_PEQUEÑA, bg=COLOR_BG).pack(side="left")
+                e_nota = tk.Entry(fila_nota, font=FONT_NORMAL, relief="solid", bd=1)
+                e_nota.pack(side="left", fill="x", expand=True, padx=(4, 0))
+                entries_nota[sub_id] = e_nota
+
+        estado = {"confirmado": False}
+        fila_botones = tk.Frame(ventana, bg=COLOR_BG)
+        fila_botones.pack(fill="x", padx=15, pady=12)
+        self._boton(fila_botones, "Cancelar", ventana.destroy, ancho=14).pack(side="left")
+
+        def _confirmar():
+            estado["confirmado"] = True
+            ventana.destroy()
+        self._boton(fila_botones, "✓ Continuar", _confirmar,
+                   color_bg=COLOR_EXITO, color_fg="white", ancho=16).pack(side="right")
+
+        ventana.update_idletasks()
+        ventana.geometry(f"640x{ventana.winfo_reqheight()}")
+        self.wait_window(ventana)
+        if not estado["confirmado"]:
+            return None
+        return {sub_id: {"modo": var.get(), "nota": entries_nota[sub_id].get().strip() or None}
+               for sub_id, var in variables.items()}
+
+    def _prod_repuntar_referencias(self, id_viejo, id_nuevo):
+        """
+        Reemplaza toda referencia a `id_viejo` como componente-Producto por
+        `id_nuevo`, en self._prod_receta y en cualquier receta anidada en
+        memoria — cubre cualquier profundidad donde aparezca.
+        """
+        for lista in (self._prod_receta, *self._prod_recetas_anidadas.values()):
+            for fila in lista:
+                if fila["tipo"] == "producto" and fila["id"] == id_viejo:
+                    fila["id"] = id_nuevo
+        # Si el propio sub-producto clonado tenía a su vez su receta anidada
+        # abierta en memoria, esa entrada migra al nuevo id.
+        if id_viejo in self._prod_recetas_anidadas:
+            self._prod_recetas_anidadas[id_nuevo] = self._prod_recetas_anidadas.pop(id_viejo)
+
+    def _prod_tipo_alimento_cambiado(self):
+        """
+        "Mascotas" todavía no tiene validación normativa propia: por ahora
+        no se deja elegir — avisa y vuelve a la opción que estaba antes.
+        """
+        if self._tipo_alimento_var.get() == "mascotas":
+            messagebox.showinfo(
+                "No implementado",
+                "La validación normativa para alimentación animal se "
+                "habilitará en una versión futura.")
+            self._tipo_alimento_var.set(self._tipo_alimento_anterior)
+        else:
+            self._tipo_alimento_anterior = self._tipo_alimento_var.get()
+
+    def _prod_leer_formulario(self) -> dict:
+        """
+        Lee y valida los campos generales del formulario (no la receta, que
+        cada llamador trata distinto). Lanza ValueError con el mensaje a
+        mostrarle al usuario si algo no es válido.
+        """
+        nombre = self._prod_entries["nombre"].get().strip()
+        desc = self._prod_entries["descripcion"].get().strip()
+        h_str = self._prod_entries["humedad_final"].get().strip().replace(",", ".")
+
+        if not nombre:
+            raise ValueError("El nombre del Producto no puede estar vacío.")
+        if not self._prod_receta:
+            raise ValueError("Agrega al menos un ingrediente o producto a la receta.")
+
+        humedad_f = float(h_str) / 100.0 if h_str else 0.0
+        total_pct = sum(f["pct"] for f in self._prod_receta)
+        if abs(total_pct - 100.0) > 0.01:
+            raise ValueError(
+                f"Los porcentajes deben sumar 100%.\nTotal actual: {total_pct:.4f}%")
+
+        sv = self._prod_entries["semanas_caducidad_override"].get().strip()
+        return {
+            "nombre": nombre,
+            "descripcion": desc,
+            "humedad_final": humedad_f,
+            "critico": self._critico_var.get(),
+            "es_vendible": self._vendible_var.get(),
+            "tipo_alimento": self._tipo_alimento_var.get(),
+            "porcion_g": float(
+                self._prod_entries["porcion_g"].get().strip().replace(",", ".") or "25"),
+            "gramaje_g": float(
+                self._prod_entries["gramaje_g"].get().strip().replace(",", ".") or "200"),
+            "semanas_caducidad_override": int(sv) if sv else None,
+            "trazas": self._prod_entries["trazas"].get().strip() or None,
+        }
 
     def _guardar_producto(self, modo, prod_id):
-        if not self._prod_confirmar_recetas_compartidas(prod_id):
-            return
+        decisiones = self._prod_elegir_modo_guardado_anidadas(prod_id)
+        if decisiones is None:
+            return   # el usuario canceló el diálogo de sub-productos editados
+        sub_ids_a_modificar = {sid for sid, d in decisiones.items() if d["modo"] == "modificar"}
+        sub_ids_a_clonar = {sid: d for sid, d in decisiones.items() if d["modo"] == "clonar"}
         try:
-            nombre = self._prod_entries["nombre"].get().strip()
-            desc = self._prod_entries["descripcion"].get().strip()
-            h_str = self._prod_entries["humedad_final"].get().strip().replace(",", ".")
-            critico = self._critico_var.get()
-            vendible = self._vendible_var.get()
-
-            if not nombre:
-                raise ValueError("El nombre del Producto no puede estar vacío.")
-            if not self._prod_receta:
-                raise ValueError("Agrega al menos un ingrediente o producto a la receta.")
-
-            humedad_f = float(h_str) / 100.0 if h_str else 0.0
-            total_pct = sum(f["pct"] for f in self._prod_receta)
-            if abs(total_pct - 100.0) > 0.01:
-                raise ValueError(
-                    f"Los porcentajes deben sumar 100%.\nTotal actual: {total_pct:.4f}%")
-
-            porcion_g = 25.0
-            gramaje_g = 200.0
-            semanas_ov = None
-            sv = self._prod_entries["semanas_caducidad_override"].get().strip()
-            if sv:
-                semanas_ov = int(sv)
-            trazas = self._prod_entries["trazas"].get().strip() or None
-            porcion_g = float(
-                self._prod_entries["porcion_g"].get().strip().replace(",", ".") or "25")
-            gramaje_g = float(
-                self._prod_entries["gramaje_g"].get().strip().replace(",", ".") or "200")
+            campos = self._prod_leer_formulario()
+            nombre, desc = campos["nombre"], campos["descripcion"]
+            humedad_f = campos["humedad_final"]
+            critico, vendible = campos["critico"], campos["es_vendible"]
+            porcion_g, gramaje_g = campos["porcion_g"], campos["gramaje_g"]
+            semanas_ov = campos["semanas_caducidad_override"]
+            trazas = campos["trazas"]
+            tipo_alimento = campos["tipo_alimento"]
 
             with Session(engine) as s:
+                # Recetas anidadas elegidas como "clonar": se resuelven ANTES
+                # de construir la receta de este producto, de la más profunda
+                # a la más superficial, para que un padre clonado ya apunte a
+                # los clones de SUS propios hijos si también se clonaron.
+                for sub_id in sorted(sub_ids_a_clonar, key=self._prod_profundidad_de, reverse=True):
+                    original = s.get(Producto, sub_id)
+                    if original is None:
+                        continue
+                    nota = sub_ids_a_clonar[sub_id]["nota"]
+                    nombre_temporal = f"{original.nombre} [clonando #{sub_id}]"
+                    nueva = clonar_version(
+                        s, original, nombre_temporal, nota=nota,
+                        receta_override=self._prod_recetas_anidadas.get(sub_id))
+                    s.flush()
+                    nueva.nombre = f"{original.nombre} — {nueva.etiqueta_version}"
+                    self._prod_repuntar_referencias(sub_id, nueva.id)
+                s.flush()
+
                 if modo == "crear":
                     p = Producto(nombre=nombre, descripcion=desc,
                                 humedad_final=humedad_f, critico=critico,
                                 es_vendible=vendible,
                                 porcion_g=porcion_g, gramaje_g=gramaje_g,
                                 semanas_caducidad_override=semanas_ov,
-                                trazas=trazas)
+                                trazas=trazas, tipo_alimento=tipo_alimento)
                     s.add(p)
                     s.flush()
+                    p.familia_id = p.id   # nace como v1 de su propia familia
                 else:
                     p = s.get(Producto, prod_id)
                     p.nombre = nombre
@@ -1965,6 +2385,7 @@ class AppNutricion(tk.Tk):
                     p.gramaje_g = gramaje_g
                     p.semanas_caducidad_override = semanas_ov
                     p.trazas = trazas
+                    p.tipo_alimento = tipo_alimento
                     p.receta_ingredientes = []
                     p.receta_productos = []
                     p.costos_operativos = []
@@ -1992,10 +2413,10 @@ class AppNutricion(tk.Tk):
                     ))
                 s.flush()
 
-                # Recetas anidadas que se editaron desde la matriz (edición
-                # directa de % efectivo + rebalanceo dentro de un sub-producto
-                # expandido): se persisten en SU PROPIO Producto, no en este.
-                for sub_id in self._prod_recetas_anidadas_editadas:
+                # Recetas anidadas donde se eligió "modificar la existente"
+                # (en vez de clonar): se persisten en SU PROPIO Producto, no
+                # en este, y SÍ afectan a cualquier otro producto que la use.
+                for sub_id in sub_ids_a_modificar:
                     sub = s.get(Producto, sub_id)
                     if sub is None:
                         continue
@@ -2026,6 +2447,7 @@ class AppNutricion(tk.Tk):
                 micros       = p_l.tabla_micronutrientes_filtrada()
                 descs        = p_l.evaluar_descriptores_micronutrientes()
                 ficha        = consolidar_etiquetado(p_l)
+                tipo_alimento_p = p_l.tipo_alimento
 
                 cad_info = {
                     "prod_id": p.id,
@@ -2041,6 +2463,7 @@ class AppNutricion(tk.Tk):
                 f"Tabla Nutricional — {nombre_p}",
                 nombre_p, tabla_100g, tabla_p,
                 porcion_final, merma_pct, factor, costo_kg,
+                tipo_alimento=tipo_alimento_p,
                 critico=critico_p, critico_auto=critico_auto,
                 humedad_final_pct=humedad_pct, micronutrientes=micros,
                 descriptores=descs, caducidad_info=cad_info, ficha=ficha)
@@ -2052,6 +2475,64 @@ class AppNutricion(tk.Tk):
             messagebox.showerror("Duplicado", "Ya existe un Producto con ese nombre.")
         except Exception as exc:
             messagebox.showerror("Error inesperado", str(exc))
+
+    def _prod_guardar_como_nueva_version(self, prod_id):
+        """
+        Clona `prod_id` como una versión nueva de su propia familia, con el
+        estado ACTUAL del formulario (receta, costos y campos generales) —
+        a diferencia de "Guardar Producto", nunca toca la versión original
+        ni repuntea a quienes ya la usan; esos siguen en la versión vieja
+        hasta que alguien los edite y los repuntee a mano.
+        """
+        try:
+            campos = self._prod_leer_formulario()
+        except ValueError as exc:
+            messagebox.showerror("Error de validación", str(exc))
+            return
+
+        nota = simpledialog.askstring(
+            "Nueva versión", "Nota de la versión (opcional, ej. 'Ajuste proteína'):",
+            parent=self)
+        if nota is not None:
+            nota = nota.strip() or None
+
+        try:
+            with Session(engine) as s:
+                original = s.get(Producto, prod_id)
+                if original is None:
+                    messagebox.showerror("Error", "Producto no encontrado.")
+                    return
+                nombre_temporal = f"{original.nombre} [clonando #{prod_id}]"
+                nueva = clonar_version(
+                    s, original, nombre_temporal, nota=nota,
+                    receta_override=self._prod_receta,
+                    costos_override=self._prod_costos)
+                s.flush()
+                nueva.descripcion = campos["descripcion"]
+                nueva.humedad_final = campos["humedad_final"]
+                nueva.critico = campos["critico"]
+                nueva.es_vendible = campos["es_vendible"]
+                nueva.porcion_g = campos["porcion_g"]
+                nueva.gramaje_g = campos["gramaje_g"]
+                nueva.semanas_caducidad_override = campos["semanas_caducidad_override"]
+                nueva.trazas = campos["trazas"]
+                nueva.tipo_alimento = campos["tipo_alimento"]
+                nueva.nombre = f"{campos['nombre']} — {nueva.etiqueta_version}"
+                s.commit()
+                nueva_id = nueva.id
+                nombre_nueva = nueva.nombre
+        except IntegrityError:
+            messagebox.showerror("Duplicado", "Ya existe un Producto con ese nombre.")
+            return
+        except Exception as exc:
+            messagebox.showerror("Error inesperado", str(exc))
+            return
+
+        messagebox.showinfo(
+            "✅ Nueva versión creada",
+            f"'{nombre_nueva}' creada. La versión anterior y los productos que "
+            f"ya la usan no se modificaron — repúntalos manualmente si corresponde.")
+        self.mostrar_detalle_producto(nueva_id)
 
     def _ver_tabla_prod(self, prod_id):
         try:
@@ -2073,6 +2554,7 @@ class AppNutricion(tk.Tk):
                 micros       = p.tabla_micronutrientes_filtrada()
                 descs        = p.evaluar_descriptores_micronutrientes()
                 ficha        = consolidar_etiquetado(p)
+                tipo_alimento_p = p.tipo_alimento
 
                 cad_info = {
                     "prod_id": prod_id,
@@ -2084,6 +2566,7 @@ class AppNutricion(tk.Tk):
             self._mostrar_toplevel_nutricional(
                 f"Tabla Nutricional — {nombre}",
                 nombre, tabla_100g, tabla_p, porcion_g, merma_pct, factor, costo,
+                tipo_alimento=tipo_alimento_p,
                 critico=critico, critico_auto=critico_auto,
                 humedad_final_pct=humedad_pct, micronutrientes=micros,
                 descriptores=descs, caducidad_info=cad_info, ficha=ficha)

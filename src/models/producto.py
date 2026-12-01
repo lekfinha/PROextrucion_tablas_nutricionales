@@ -37,7 +37,7 @@ from datetime import datetime, date
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (Boolean, DateTime, Date, Float, ForeignKey, Integer,
-                         String, Text)
+                         String, Text, func)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.database import Base
@@ -63,6 +63,7 @@ NUTRIENTES = [
     "colesterol_mg",
     "carbohidratos_disp_g",
     "azucares_totales_g",
+    "azucares_anadidos_g",
     "sorbitol_g",
     "maltitol_g",
     "fibra_dietetica_g",
@@ -74,6 +75,17 @@ NUTRIENTES = [
 # Umbral de declaración de micronutrientes en la tabla nutricional.
 # RSA Art 118: se declaran solo los que aportan >= 5% de la DDR por porción.
 UMBRAL_DECLARACION_DDR = 5.0
+
+# Clasificación del Producto por tipo de alimento (RSA D.S. 977/1996, Título
+# XXVIII para "infantil"). Determina qué validaciones normativas adicionales
+# se aplican en la Tabla Nutricional — ver src.normativas.validar_alimento_infantil.
+# "mascotas" existe como valor posible pero el formulario no deja elegirlo
+# todavía (ver AppNutricion._prod_tipo_alimento_cambiado).
+TIPOS_ALIMENTO: dict[str, str] = {
+    "adulto":   "Adulto",
+    "infantil": "Infantil / Bebés",
+    "mascotas": "Mascotas (Próximamente)",
+}
 
 # Etiquetas legibles — colesterol indentado bajo grasas
 ETIQUETAS_NUTRIENTES: dict[str, str] = {
@@ -87,6 +99,7 @@ ETIQUETAS_NUTRIENTES: dict[str, str] = {
     "colesterol_mg":            "    Colesterol (mg)",
     "carbohidratos_disp_g":     "H. de Carbono Disponibles (g)",
     "azucares_totales_g":       "    Azúcares Totales (g)",
+    "azucares_anadidos_g":      "        Azúcares Añadidos (g)",
     "sorbitol_g":               "    Sorbitol (g)",
     "maltitol_g":               "    Maltitol (g)",
     "fibra_dietetica_g":        "Fibra Dietética (g)",
@@ -239,6 +252,11 @@ class Producto(Base):
     # elabora este nodo. Sube hasta la raíz igual que el de los ingredientes.
     trazas: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
 
+    # Clasificación por tipo de alimento — ver TIPOS_ALIMENTO. Habilita las
+    # validaciones normativas de alimentos infantiles en la Tabla Nutricional.
+    tipo_alimento: Mapped[str] = mapped_column(
+        String, default="adulto", server_default="'adulto'")
+
     # Trazabilidad
     fecha_creacion: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.now, nullable=False)
@@ -246,6 +264,16 @@ class Producto(Base):
     # calculada en cascada desde los componentes.
     semanas_caducidad_override: Mapped[int | None] = mapped_column(
         Integer, nullable=True, default=None)
+
+    # ── Control de versiones ──────────────────────────────────────────────────
+    # Todas las versiones de "el mismo" producto comparten familia_id — el de
+    # la v1 (su propio id). Sin FK real a propósito: una versión vieja debe
+    # poder seguir existiendo aunque la v1 que le dio origen se borre.
+    # "¿Qué versión referencia este padre?" no depende de esto — eso ya lo fija
+    # RecetaProducto.hijo_id apuntando al id exacto de la versión elegida.
+    familia_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    version_numero: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    version_nota: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
 
     # ── Relaciones ORM ────────────────────────────────────────────────────────
     receta_ingredientes: Mapped[list[RecetaIngrediente]] = relationship(
@@ -569,6 +597,89 @@ class Producto(Base):
         return items
 
     # ══════════════════════════════════════════════════════════════════════════
+    # CONTROL DE VERSIONES
+    # ══════════════════════════════════════════════════════════════════════════
+
+    @property
+    def etiqueta_version(self) -> str:
+        """Texto para el selector de versión: 'v1 (Original)' / 'v2 (Ajuste proteína)'."""
+        base = f"v{self.version_numero}"
+        if self.version_nota:
+            return f"{base} ({self.version_nota})"
+        return f"{base} (Original)" if self.version_numero == 1 else base
+
+    # ══════════════════════════════════════════════════════════════════════════
 
     def __repr__(self) -> str:
         return f"<Producto id={self.id} nombre='{self.nombre}'>"
+
+
+def clonar_version(session, original: "Producto", nombre_nuevo: str,
+                   nota: str | None = None, receta_override: list[dict] | None = None,
+                   costos_override: list[dict] | None = None) -> "Producto":
+    """
+    Crea una nueva versión de `original`: datos generales iguales, en una
+    fila propia — no modifica `original` ni a quienes lo referencian (su
+    RecetaProducto.hijo_id sigue apuntando a la versión vieja).
+
+    `receta_override`/`costos_override`: si se pasan (formato de
+    src.ui.app — [{"tipo","id","nombre","pct"}, ...] / [{"nombre","tipo",
+    "valor"}, ...], valores en %/0-100), la nueva versión nace con ESOS
+    componentes/costos en vez de copiar los que `original` tiene guardados
+    en la BD — así el editor puede clonar exactamente lo que el usuario
+    está viendo en pantalla (aún no guardado), no la versión vieja.
+
+    El llamador decide qué hacer con la nueva fila (ej. repuntar la receta
+    del producto que se estaba editando para que use esta versión en vez de
+    la anterior). Requiere session.flush() previo en `original` si viene de
+    una edición en memoria aún no volcada a la BD.
+    """
+    siguiente = (session.query(func.max(Producto.version_numero))
+                .filter(Producto.familia_id == original.familia_id).scalar() or 0) + 1
+    nueva = Producto(
+        nombre=nombre_nuevo,
+        descripcion=original.descripcion,
+        critico=original.critico,
+        es_vendible=original.es_vendible,
+        porcion_g=original.porcion_g,
+        gramaje_g=original.gramaje_g,
+        humedad_final=original.humedad_final,
+        trazas=original.trazas,
+        tipo_alimento=original.tipo_alimento,
+        semanas_caducidad_override=original.semanas_caducidad_override,
+        familia_id=original.familia_id,
+        version_numero=siguiente,
+        version_nota=nota,
+    )
+    session.add(nueva)
+    session.flush()
+
+    if receta_override is not None:
+        for fila in receta_override:
+            if fila["tipo"] == "ingrediente":
+                session.add(RecetaIngrediente(producto_id=nueva.id,
+                                              ingrediente_id=fila["id"],
+                                              proporcion=fila["pct"] / 100.0))
+            else:
+                session.add(RecetaProducto(padre_id=nueva.id, hijo_id=fila["id"],
+                                           proporcion=fila["pct"] / 100.0))
+    else:
+        for rel in original.receta_ingredientes:
+            session.add(RecetaIngrediente(producto_id=nueva.id,
+                                          ingrediente_id=rel.ingrediente_id,
+                                          proporcion=rel.proporcion))
+        for comp in original.receta_productos:
+            session.add(RecetaProducto(padre_id=nueva.id, hijo_id=comp.hijo_id,
+                                       proporcion=comp.proporcion))
+
+    if costos_override is not None:
+        for i, fila in enumerate(costos_override, 1):
+            valor_db = (fila["valor"] / 100.0 if fila["tipo"] == "porcentual"
+                       else fila["valor"])
+            session.add(CostoOperativo(producto_id=nueva.id, nombre=fila["nombre"],
+                                       tipo=fila["tipo"], valor=valor_db, orden=i))
+        return nueva
+    for co in original.costos_operativos:
+        session.add(CostoOperativo(producto_id=nueva.id, nombre=co.nombre,
+                                   tipo=co.tipo, valor=co.valor, orden=co.orden))
+    return nueva

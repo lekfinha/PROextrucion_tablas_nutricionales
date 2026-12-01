@@ -129,3 +129,19 @@ def sincronizar_catalogo_micronutrientes() -> list[str]:
                 (datos["nombre"], datos["unidad"], datos["ddr"]))
             agregados.append(datos["nombre"])
     return agregados
+
+
+def asegurar_familia_version() -> int:
+    """
+    Todo Producto creado antes del control de versiones no tiene familia_id
+    (la columna se agrega NULL vía migrar_columnas_faltantes). Se vuelve
+    raíz de su propia familia — v1 — la primera vez que se detecta.
+    Idempotente: solo toca los que aún tienen familia_id NULL.
+    """
+    with engine.begin() as con:
+        filas = con.exec_driver_sql(
+            "SELECT id FROM productos WHERE familia_id IS NULL").fetchall()
+        for (pid,) in filas:
+            con.exec_driver_sql(
+                "UPDATE productos SET familia_id = ? WHERE id = ?", (pid, pid))
+    return len(filas)

@@ -12,6 +12,8 @@ Retorna una lista de dicts:
 
 from __future__ import annotations
 
+from src.etiquetado import TIPO_COLORANTE, TIPO_EDULCORANTE
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # CHILE — Ley 20.606 / RSA Art. 120
@@ -200,3 +202,78 @@ def calcular_sellos(
 def listar_normativas() -> list[str]:
     """Retorna los nombres de todas las normativas registradas."""
     return list(NORMATIVAS_DISPONIBLES.keys())
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CHILE — Alimentos para Lactantes y Niños de Corta Edad (D.S. 977/1996,
+# RSA Título XXVIII)
+#
+# Los umbrales numéricos de azúcar añadida, fibra y sodio son los de
+# referencia más citados para esta categoría; deben ser confirmados por
+# Asuntos Regulatorios antes de usarse como única fuente de cumplimiento
+# — este módulo da la mecánica de alerta, no un dictamen legal.
+# ══════════════════════════════════════════════════════════════════════════════
+
+LIMITE_AZUCAR_ANADIDO_INFANTIL_G = 0.0    # g/100g — Título XXVIII restringe/prohíbe azúcar añadida
+LIMITE_FIBRA_INFANTIL_G          = 5.0    # g/100g — exceso de fibra no recomendado en esta edad
+LIMITE_SODIO_INFANTIL_MG         = 100.0  # mg/100g
+
+
+def validar_alimento_infantil(
+    tabla_100g: dict[str, float],
+    ficha=None,
+) -> list[dict]:
+    """
+    Comprobaciones específicas para Producto.tipo_alimento == "infantil"
+    (D.S. 977/1996, Título XXVIII). `ficha` es el FichaEtiquetado consolidado
+    del producto (src.etiquetado.consolidar_etiquetado) — de ahí vienen los
+    edulcorantes/colorantes declarados; se omiten esas dos comprobaciones si
+    no se pasa.
+
+    Retorna [{"nivel": "alerta"|"ok", "mensaje": str}, ...].
+    """
+    resultados: list[dict] = []
+
+    azucar_anadido = tabla_100g.get("azucares_anadidos_g", 0.0)
+    if azucar_anadido > LIMITE_AZUCAR_ANADIDO_INFANTIL_G:
+        resultados.append({"nivel": "alerta", "mensaje": (
+            f"Azúcares añadidos: {azucar_anadido:.2f} g/100g — la norma restringe "
+            "la adición de azúcares en alimentos infantiles (no cuentan los "
+            "azúcares intrínsecos de frutas/jugos naturales, que se declaran "
+            "aparte como Azúcares Totales).")})
+    else:
+        resultados.append({"nivel": "ok",
+                           "mensaje": "Sin azúcares añadidos."})
+
+    fibra = tabla_100g.get("fibra_dietetica_g", 0.0)
+    if fibra > LIMITE_FIBRA_INFANTIL_G:
+        resultados.append({"nivel": "alerta", "mensaje": (
+            f"Fibra dietética: {fibra:.2f} g/100g supera el límite de "
+            f"{LIMITE_FIBRA_INFANTIL_G:g} g/100g recomendado para lactantes/niños "
+            "de corta edad — el exceso de fibra está restringido en esta categoría.")})
+    else:
+        resultados.append({"nivel": "ok",
+                           "mensaje": f"Fibra dietética dentro del límite ({fibra:.2f} g/100g)."})
+
+    sodio = tabla_100g.get("sodio_mg", 0.0)
+    if sodio > LIMITE_SODIO_INFANTIL_MG:
+        resultados.append({"nivel": "alerta", "mensaje": (
+            f"Sodio: {sodio:.1f} mg/100g supera el límite de "
+            f"{LIMITE_SODIO_INFANTIL_MG:g} mg/100g para alimentación infantil.")})
+    else:
+        resultados.append({"nivel": "ok",
+                           "mensaje": f"Sodio dentro del límite ({sodio:.1f} mg/100g)."})
+
+    if ficha is not None:
+        edulcorantes = [a.nombre for a in ficha.alertas if a.tipo == TIPO_EDULCORANTE]
+        if edulcorantes:
+            resultados.append({"nivel": "alerta", "mensaje": (
+                "Edulcorantes no nutritivos no permitidos en alimentación infantil: "
+                + ", ".join(edulcorantes) + ".")})
+        colorantes = [a.nombre for a in ficha.alertas if a.tipo == TIPO_COLORANTE]
+        if colorantes:
+            resultados.append({"nivel": "alerta", "mensaje": (
+                "Colorantes artificiales destacados restringidos en alimentación "
+                "infantil: " + ", ".join(colorantes) + ".")})
+
+    return resultados
