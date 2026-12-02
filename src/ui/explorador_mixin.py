@@ -13,7 +13,7 @@ from src.models.ingrediente import Ingrediente
 from src.models.producto import Producto, RecetaIngrediente
 from src.models.categoria import Categoria
 from src.ui.ayuda import AyudaContextual
-from src.ui.estilos import COLOR_BG, COLOR_PELIGRO, FONT_NORMAL
+from src.ui.estilos import COLOR_BG, FONT_NORMAL
 
 
 class ExploradorMixin:
@@ -34,8 +34,6 @@ class ExploradorMixin:
         self._e_buscar_arbol.pack(side="left", fill="x", expand=True, padx=(4, 10))
         self._e_buscar_arbol.bind("<KeyRelease>", self._filtrar_arbol)
 
-        self._boton(barra, "🗑️ Eliminar", self._eliminar_seleccionado,
-                    color_bg=COLOR_PELIGRO, color_fg="white", ancho=12).pack(side="left", padx=2)
         self._boton(barra, "⚙️ Configuración Global", self.mostrar_configuracion_global,
                     ancho=22).pack(side="left", padx=2)
 
@@ -225,18 +223,39 @@ class ExploradorMixin:
 
     def _eliminar_seleccionado(self):
         """
-        Botón global de la barra superior y tecla Supr sobre el árbol:
-        borra lo que esté seleccionado. Un Ingrediente usado en alguna
-        receta (Producto o Borrador) no se puede eliminar — se bloquea con
-        aviso en vez de dejar referencias rotas (la FK es RESTRICT, pero
-        SQLite no la aplica en este motor sin PRAGMA foreign_keys).
+        Tecla Supr sobre el árbol y "🗑️ Eliminar"/"🗑️ Eliminar Categoría" del
+        menú contextual: borra lo que esté seleccionado — Ingrediente,
+        Producto o una Categoría real (no la pseudo-carpeta "Sin
+        Categoría"). Un Ingrediente usado en alguna receta (Producto o
+        Borrador) no se puede eliminar — se bloquea con aviso en vez de
+        dejar referencias rotas (la FK es RESTRICT, pero SQLite no la
+        aplica en este motor sin PRAGMA foreign_keys).
         """
         sel = self._seleccion_actual
-        if not sel or sel[0] not in ("ingrediente", "producto"):
-            messagebox.showinfo("Eliminar",
-                                "Selecciona un Ingrediente o Producto en el árbol primero.")
+        if not sel:
+            messagebox.showinfo(
+                "Eliminar",
+                "Selecciona un Ingrediente, Producto o Categoría en el árbol primero.")
             return
-        kind, id_ = sel
+        kind, payload = sel
+
+        if kind.startswith("categoria_"):
+            cat_id = payload["cat_id"] if isinstance(payload, dict) else None
+            if cat_id is None:
+                messagebox.showinfo(
+                    "Eliminar", "\"Sin Categoría\" no es una categoría real; no se puede eliminar.")
+                return
+            if self._categoria_eliminar(cat_id):
+                self._seleccion_actual = None
+                self._poblar_arbol_preservando_expansion()
+            return
+
+        if kind not in ("ingrediente", "producto"):
+            messagebox.showinfo(
+                "Eliminar",
+                "Selecciona un Ingrediente, Producto o Categoría en el árbol primero.")
+            return
+        id_ = payload
         etiqueta = "Ingrediente" if kind == "ingrediente" else "Producto"
         if kind == "ingrediente":
             with Session(engine) as s:
