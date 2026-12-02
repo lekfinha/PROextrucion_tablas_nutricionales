@@ -186,7 +186,8 @@ def _receta_directa(producto: "Producto") -> list[dict]:
 def _nodo_arbol(session: Session, componentes: list[dict], humedad_final: float,
                 factor_heredado: float, pct_heredado: float, ruta: tuple[str, ...],
                 expandidos: set[tuple[str, ...]],
-                recetas_override: dict[int, list[dict]] | None) -> dict:
+                recetas_override: dict[int, list[dict]] | None,
+                visitados: frozenset[int] = frozenset()) -> dict:
     """
     Un nivel del árbol de drill-down. `ruta` identifica este nivel (vacía
     para la raíz); cada columna hija extiende la ruta con "tipo:id" para que
@@ -201,6 +202,11 @@ def _nodo_arbol(session: Session, componentes: list[dict], humedad_final: float,
     memoria (aún no guardadas) que reemplazan lo que habría que leer de la
     BD para ese Producto. Así una edición de % efectivo dentro de un
     sub-producto expandido se refleja de inmediato sin necesitar guardar.
+
+    `visitados`: ids de Producto ya recorridos en esta rama de descenso —
+    expandir manualmente un ciclo (A contiene a B, B contiene a A) no debe
+    colgar la UI; se corta con un "error" en esa rama, igual que una merma
+    imposible, en vez de agotar la pila de Python.
     """
     datos = cargar_datos(session, componentes)
     pcts = [c["pct"] for c in datos["columnas"]]
@@ -223,13 +229,19 @@ def _nodo_arbol(session: Session, componentes: list[dict], humedad_final: float,
                                  "factor_herencia": pct_heredado, "factor_heredado": factor_heredado,
                                  "ruta": ruta_col, "expandible": True, "valores": aporte})
                 continue
+            if hijo.id in visitados:
+                columnas.append({"grupo": True, "nombre": col["nombre"], "ruta": ruta_col,
+                                 "hijos": [],
+                                 "error": (f"Ciclo detectado: '{col['nombre']}' ya aparece "
+                                          "como ancestro de esta rama.")})
+                continue
             override = recetas_override.get(col["id"]) if recetas_override else None
             receta_hijo = override if override is not None else _receta_directa(hijo)
             sub_factor = factor_heredado * calc["factor"] * (pcts[j] / 100.0)
             sub_pct_heredado = pct_heredado * (pcts[j] / 100.0)
             sub = _nodo_arbol(session, receta_hijo, hijo.humedad_final,
                               sub_factor, sub_pct_heredado, ruta_col, expandidos,
-                              recetas_override)
+                              recetas_override, visitados | {hijo.id})
             columnas.append({"grupo": True, "nombre": col["nombre"], "ruta": ruta_col,
                              "hijos": sub["columnas"], "error": sub.get("error")})
         else:

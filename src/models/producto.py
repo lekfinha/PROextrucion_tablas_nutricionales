@@ -33,7 +33,9 @@ COSTOS:
 
 from __future__ import annotations
 
+import contextvars
 from datetime import datetime, date
+from functools import wraps
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (Boolean, DateTime, Date, Float, ForeignKey, Integer,
@@ -170,15 +172,40 @@ class RecetaProducto(Base):
 # Cascada de Costos Operativos (una sola tabla para todos los productos)
 # ──────────────────────────────────────────────────────────────────────────────
 
+# Tipos de etapa soportados por tipo_etapa — ver CostoOperativo. Los dos
+# primeros son el "tipo" legado (solo costo); los tres de masa son nuevos y
+# alimentan factor_rendimiento_etapas() en vez de aplicar().
+TIPOS_ETAPA_COSTO = ("costo_porcentual", "costo_fijo_kg")
+TIPOS_ETAPA_MASA = ("evaporacion", "merma_porcentual", "merma_fija_kg")
+
+# tipo (legado) → tipo_etapa equivalente, para productos/filas creadas antes
+# de que existiera tipo_etapa (siempre nace en None para esas filas).
+_TIPO_LEGADO_A_ETAPA = {"porcentual": "costo_porcentual", "fijo": "costo_fijo_kg"}
+
+
 class CostoOperativo(Base):
     """
-    Un paso en la cascada de costos de un Producto.
+    Un paso ordenado de la cascada de costos/rendimiento de un Producto.
 
-    - tipo = "porcentual": costo_nuevo = costo_anterior / (1 − valor)
-      Ejemplo: Tamizado pierde 1% → valor = 0.01
+    `tipo` (legado, sigue existiendo para no romper filas/UI ya guardadas):
+    - "porcentual": costo_nuevo = costo_anterior / (1 − valor)
+    - "fijo":       costo_nuevo = costo_anterior + valor
 
-    - tipo = "fijo": costo_nuevo = costo_anterior + valor
-      Ejemplo: Energía suma $200 CLP/kg → valor = 200
+    `tipo_etapa` (nuevo, opcional — si está presente manda sobre `tipo`):
+    - "costo_porcentual" / "costo_fijo_kg": equivalentes a los de arriba,
+      con nombre explícito.
+    - "evaporacion" / "merma_porcentual": pérdida de masa como fracción
+      directa en `valor` (0–1) — ej. Tamizado pierde 2% → valor = 0.02.
+    - "merma_fija_kg": pérdida de masa fija de arranque/lote, en kg
+      (`valor`) sobre un lote de referencia `volumen_lote_kg` — la fracción
+      efectiva es valor / volumen_lote_kg.
+
+    Las etapas de masa NO tocan el costo en aplicar(): alimentan
+    Producto.factor_rendimiento_etapas(), que es la única fuente de verdad
+    que consumen tanto la tabla nutricional como el costo final por kg —
+    así no se duplica la merma entre ambos cálculos ni entre niveles del
+    árbol (cada nodo aplica su propia cascada una sola vez; ver
+    Producto.costo_final_kg/tabla_nutricional_100g).
     """
     __tablename__ = "costos_operativos"
 
@@ -189,28 +216,101 @@ class CostoOperativo(Base):
     )
     nombre: Mapped[str] = mapped_column(String, nullable=False)
     tipo: Mapped[str] = mapped_column(String, nullable=False)
+    tipo_etapa: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
     valor: Mapped[float] = mapped_column(Float, default=0.0)
+    moneda: Mapped[str] = mapped_column(String, default="CLP", server_default="'CLP'")
+    volumen_lote_kg: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
     orden: Mapped[int] = mapped_column(Integer, default=0)
 
     producto: Mapped["Producto"] = relationship(
         back_populates="costos_operativos")
 
+    @property
+    def tipo_efectivo(self) -> str:
+        """tipo_etapa si está definido; si no, la traducción del tipo legado."""
+        return self.tipo_etapa or _TIPO_LEGADO_A_ETAPA.get(self.tipo, self.tipo)
+
+    def es_etapa_de_masa(self) -> bool:
+        return self.tipo_efectivo in TIPOS_ETAPA_MASA
+
+    def merma_fraccion(self) -> float:
+        """Fracción de masa perdida en esta etapa (0.0–<1.0); 0.0 si no es de masa."""
+        t = self.tipo_efectivo
+        if t in ("evaporacion", "merma_porcentual"):
+            return self.valor
+        if t == "merma_fija_kg":
+            if not self.volumen_lote_kg:
+                return 0.0
+            return self.valor / self.volumen_lote_kg
+        return 0.0
+
     def aplicar(self, costo_entrada: float) -> float:
-        """Aplica este paso al costo de entrada y retorna el costo de salida."""
-        if self.tipo == "porcentual":
+        """
+        Aplica este paso al costo de entrada y retorna el costo de salida.
+        Las etapas de masa no modifican el costo aquí — ver el docstring de
+        la clase y Producto.factor_rendimiento_etapas().
+        """
+        t = self.tipo_efectivo
+        if t == "costo_porcentual":
             if self.valor >= 1.0:
                 raise ValueError(
                     f"CostoOperativo '{self.nombre}': valor porcentual "
                     f"{self.valor} debe ser < 1.0.")
             return costo_entrada / (1.0 - self.valor)
-        elif self.tipo == "fijo":
+        elif t == "costo_fijo_kg":
             return costo_entrada + self.valor
+        elif self.es_etapa_de_masa():
+            return costo_entrada
         else:
-            raise ValueError(f"Tipo '{self.tipo}' no reconocido.")
+            raise ValueError(f"Tipo '{t}' no reconocido.")
 
     def __repr__(self) -> str:
-        return (f"<CostoOperativo '{self.nombre}' tipo={self.tipo} "
+        return (f"<CostoOperativo '{self.nombre}' tipo_efectivo={self.tipo_efectivo} "
                 f"valor={self.valor} orden={self.orden}>")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Guarda de ciclos para los métodos recursivos del árbol BOM
+# ──────────────────────────────────────────────────────────────────────────────
+
+class CicloBomError(ValueError):
+    """La receta de un Producto se refiere a sí misma, directa o indirectamente.
+
+    arbol_contiene() ya bloquea esto al editar desde la UI, pero no hay
+    nada a nivel de modelo/BD que lo impida (ver auditoría: FKs decorativas,
+    sin PRAGMA foreign_keys para un ciclo real). Este error es la última
+    línea de defensa para no agotar la pila con RecursionError."""
+
+
+def _sin_ciclos(metodo):
+    """
+    Decorador para los métodos recursivos de Producto que descienden por
+    receta_productos. Cada método decorado lleva su PROPIA pila de ids
+    visitados en la rama actual (vía contextvars, una por función) — así un
+    método recursivo que internamente llama a otro método decorado sobre el
+    mismo self (ej. tabla_nutricional_100g → factor_concentracion → merma →
+    _humedad_ponderada) no confunde esa re-entrada con un ciclo real; solo
+    se detecta un ciclo cuando la MISMA función vuelve a visitar un id ya
+    presente en su propia cadena de descenso hacia los hijos.
+    """
+    pila_var: contextvars.ContextVar[frozenset[int] | None] = contextvars.ContextVar(
+        f"_pila_sin_ciclos_{metodo.__qualname__}", default=None)
+
+    @wraps(metodo)
+    def envoltura(self: "Producto", *args, **kwargs):
+        pila = pila_var.get()
+        clave = self.id if self.id is not None else id(self)
+        if pila is not None and clave in pila:
+            raise CicloBomError(
+                f"Ciclo detectado en la receta de '{self.nombre}' "
+                f"(id={self.id}): se referencia a sí mismo, directa o "
+                f"indirectamente, a través de {metodo.__name__}.")
+        token = pila_var.set((pila or frozenset()) | {clave})
+        try:
+            return metodo(self, *args, **kwargs)
+        finally:
+            pila_var.reset(token)
+    return envoltura
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -234,6 +334,9 @@ class Producto(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True,
                                     autoincrement=True)
     nombre: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    codigo_sku: Mapped[str | None] = mapped_column(
+        String, nullable=True, default=None, unique=True)
+    unidad_base: Mapped[str] = mapped_column(String, default="kg", server_default="'kg'")
     descripcion: Mapped[str | None] = mapped_column(Text, default="")
     critico: Mapped[bool] = mapped_column(Boolean, default=False)
     # Clasificación comercial: ¿se vende tal cual (Producto Terminado) o es
@@ -312,6 +415,7 @@ class Producto(Base):
     # CÁLCULOS NUTRICIONALES
     # ══════════════════════════════════════════════════════════════════════════
 
+    @_sin_ciclos
     def _humedad_ponderada(self) -> float:
         """Σ (proporción × humedad) de todos los componentes."""
         humedad = 0.0
@@ -333,13 +437,40 @@ class Producto(Base):
                 f"Producto '{self.nombre}': merma {m} >= 1.0 es imposible.")
         return 1.0 / (1.0 - m) if m > 0 else 1.0
 
+    def factor_rendimiento_etapas(self) -> float:
+        """
+        Factor multiplicativo (≥ 1.0) acumulado por las etapas de
+        costos_operativos que representan pérdida de masa (evaporación,
+        merma mecánica porcentual, merma fija de arranque/lote) —
+        ADICIONAL a la merma por humedad de toda la vida (factor_concentracion).
+
+        Única fuente de verdad que consumen tanto tabla_nutricional_100g()
+        como costo_final_kg(), para que ninguno de los dos vuelva a contar
+        por su cuenta la merma que ya describe la cascada de etapas. Un
+        Producto sin etapas de masa (todos los de hoy) da 1.0: cero cambio
+        de comportamiento respecto de antes de esta cascada.
+        """
+        factor = 1.0
+        for paso in self.costos_operativos:
+            if not paso.es_etapa_de_masa():
+                continue
+            m = paso.merma_fraccion()
+            if m >= 1.0:
+                raise ValueError(
+                    f"Producto '{self.nombre}': la etapa '{paso.nombre}' "
+                    f"tiene una merma {m} >= 1.0, imposible.")
+            if m > 0:
+                factor /= (1.0 - m)
+        return factor
+
+    @_sin_ciclos
     def tabla_nutricional_100g(self) -> dict[str, float]:
         """
         Nutrientes por 100g del producto.
 
         1. Suma ponderada lineal de ingredientes directos
         2. Suma ponderada lineal de productos hijos (sus tablas ya incluyen concentración)
-        3. Multiplicar por factor de concentración
+        3. Multiplicar por factor de concentración (humedad + etapas de masa)
         """
         acumulado: dict[str, float] = {n: 0.0 for n in NUTRIENTES}
 
@@ -353,7 +484,7 @@ class Producto(Base):
             for nutriente in NUTRIENTES:
                 acumulado[nutriente] += comp.proporcion * hijo_tabla[nutriente]
 
-        factor = self.factor_concentracion()
+        factor = self.factor_concentracion() * self.factor_rendimiento_etapas()
         if factor != 1.0:
             for nutriente in NUTRIENTES:
                 acumulado[nutriente] *= factor
@@ -525,34 +656,50 @@ class Producto(Base):
     # CÁLCULOS DE COSTOS
     # ══════════════════════════════════════════════════════════════════════════
 
-    def costo_base_kg(self) -> float:
-        """Suma ponderada de costos de ingredientes y productos hijos."""
+    @_sin_ciclos
+    def costo_base_kg(self, tipos_cambio: dict[str, float] | None = None) -> float:
+        """
+        Suma ponderada de costos de ingredientes y productos hijos.
+
+        `tipos_cambio`: {"USD": tasa_clp, ...} — ver
+        Ingrediente.costo_neto_unidad_base_clp(). Con el valor por defecto
+        (None), cualquier ingrediente en CLP (el caso de hoy) da lo mismo
+        que antes de que existiera esta conversión; uno en otra moneda sin
+        tasa provista queda a tasa 1.0 (ver src.models.tipo_cambio).
+        """
         costo = 0.0
         for rel in self.receta_ingredientes:
-            costo += rel.proporcion * rel.ingrediente.costo_kg
+            costo += rel.proporcion * rel.ingrediente.costo_neto_unidad_base_clp(tipos_cambio)
         for comp in self.receta_productos:
-            costo += comp.proporcion * comp.hijo.costo_final_kg()
+            costo += comp.proporcion * comp.hijo.costo_final_kg(tipos_cambio)
         return costo
 
-    def costo_final_kg(self) -> float:
-        """Costo final por kg después de la cascada de costos operativos."""
-        costo = self.costo_base_kg()
+    def costo_final_kg(self, tipos_cambio: dict[str, float] | None = None) -> float:
+        """
+        Costo final por kg: cascada de etapas de costo (aplicar(), que
+        ignora las de masa) y luego el mismo factor de rendimiento de
+        etapas que concentra los nutrientes — así un kg perdido por merma
+        también encarece el kg que sí sobrevive, sin volver a calcularlo
+        por separado.
+        """
+        costo = self.costo_base_kg(tipos_cambio)
         for paso in self.costos_operativos:
             costo = paso.aplicar(costo)
-        return costo
+        return costo * self.factor_rendimiento_etapas()
 
-    def costo_por_porcion(self) -> float:
+    def costo_por_porcion(self, tipos_cambio: dict[str, float] | None = None) -> float:
         """Costo de una porción."""
-        return self.costo_final_kg() * (self.porcion_g / 1000.0)
+        return self.costo_final_kg(tipos_cambio) * (self.porcion_g / 1000.0)
 
-    def costo_empaque(self) -> float:
+    def costo_empaque(self, tipos_cambio: dict[str, float] | None = None) -> float:
         """Costo del gramaje completo del empaque."""
-        return self.costo_final_kg() * (self.gramaje_g / 1000.0)
+        return self.costo_final_kg(tipos_cambio) * (self.gramaje_g / 1000.0)
 
     # ══════════════════════════════════════════════════════════════════════════
     # CRÍTICO — AUTO-DETECCIÓN
     # ══════════════════════════════════════════════════════════════════════════
 
+    @_sin_ciclos
     def critico_calculado(self) -> bool:
         """
         Auto-detecta si el producto debería ser 'crítico' basándose en
@@ -591,6 +738,7 @@ class Producto(Base):
             return self.vida_util_dias_override
         return self.vida_util_dias_calculada()
 
+    @_sin_ciclos
     def componentes_vida_util(self) -> list[dict]:
         """
         Componentes de UN nivel, ordenados de menor a mayor duración

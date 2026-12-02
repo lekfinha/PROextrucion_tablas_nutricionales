@@ -19,6 +19,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from src.utils.redondeo import redondear_minsal
+from src.ui.ayuda import AyudaContextual
 
 BG            = "#F5F5F5"
 BG_FILA_PAR   = "#FFFFFF"
@@ -46,9 +47,12 @@ def _fmt(valor: float) -> str:
 
 
 class MatrizNutricional(tk.Frame):
-    def __init__(self, parent, on_toggle=None, on_editar_pct=None, on_toggle_bloqueo=None,
+    def __init__(self, parent, app, on_toggle=None, on_editar_pct=None, on_toggle_bloqueo=None,
                  on_menu_contextual=None, on_menu_contextual_celda=None):
         """
+        `app`: la ventana raíz (AppNutricion) — solo para que la leyenda de
+          ayuda de abajo pueda colapsarse a un ícono (?) según
+          ConfiguracionGlobal.mostrar_ayudas (ver src.ui.ayuda).
         `on_toggle(ruta)`: doble clic en un encabezado expandible/expandido.
         `on_editar_pct(ruta, texto)`: se confirmó un nuevo % efectivo (Enter o
           foco perdido) en la celda editable de una hoja.
@@ -81,9 +85,29 @@ class MatrizNutricional(tk.Frame):
         self._hbar.pack(side="bottom", fill="x")
         self._inner = tk.Frame(self._canvas, bg=BG)
         self._canvas.create_window((0, 0), window=self._inner, anchor="nw")
-        self._info = tk.Label(self, text="", font=("Segoe UI", 8), bg=BG,
+
+        fila_info = tk.Frame(self, bg=BG)
+        fila_info.pack(side="bottom", fill="x", pady=(2, 0))
+        # Σ receta — único dato que cambia en cada actualizar(): queda
+        # siempre visible, nunca se colapsa (no es "ayuda", es el resultado).
+        self._info = tk.Label(fila_info, text="", font=("Segoe UI", 8), bg=BG,
                               fg="#757575", justify="left", anchor="w")
-        self._info.pack(side="bottom", fill="x", pady=(2, 0))
+        self._info.pack(side="left")
+        # El resto (qué significan los colores/iconos, qué gestos hacer) es
+        # la leyenda fija de ayuda — depende solo de qué callbacks se
+        # pasaron, nunca cambia tras construirse, así que se arma una vez.
+        extra = "  ·  ▶ doble clic en un Producto para ver su receta" if on_toggle else ""
+        extra_pct = ("  ·  edita el % y Enter rebalancea el resto  ·  🔒 excluye del rebalanceo"
+                    if on_editar_pct else "")
+        extra_menu = "  ·  clic derecho: Ver ficha" if on_menu_contextual else ""
+        if on_menu_contextual_celda:
+            extra_menu += "  ·  clic derecho en una celda: también Buscar objetivo"
+        AyudaContextual(
+            fila_info, app,
+            f"■ componente que más aporta{extra}{extra_pct}{extra_menu}\n"
+            "Micronutrientes: aporte de los componentes; no incluye declaraciones "
+            "propias del producto.",
+            wraplength=620, bg=BG).pack(side="left", padx=(6, 0))
 
     def _limpiar(self):
         for w in self._inner.winfo_children():
@@ -232,15 +256,5 @@ class MatrizNutricional(tk.Frame):
                      bg=BG_TOTAL, anchor="e", width=ANCHO_CELDA, padx=6).grid(
                          row=i, column=n + 1, sticky="nsew")
 
-        extra = "  ·  ▶ doble clic en un Producto para ver su receta" if self._on_toggle else ""
-        extra_pct = ("  ·  edita el % y Enter rebalancea el resto  ·  🔒 excluye del rebalanceo"
-                    if self._on_editar_pct else "")
-        extra_menu = "  ·  clic derecho: Ver ficha" if self._on_menu_contextual else ""
-        if self._on_menu_contextual_celda:
-            extra_menu += "  ·  clic derecho en una celda: también Buscar objetivo"
-        self._info.config(text=(
-            f"Σ receta: {m['suma_pct']:.2f}%   ·   ■ componente que más aporta"
-            f"{extra}{extra_pct}{extra_menu}\n"
-            "Micronutrientes: aporte de los componentes; no incluye declaraciones "
-            "propias del producto."))
+        self._info.config(text=f"Σ receta: {m['suma_pct']:.2f}%")
         self._ajustar()

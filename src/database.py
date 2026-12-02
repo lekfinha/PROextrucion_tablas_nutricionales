@@ -1,7 +1,7 @@
 import sys
 from pathlib import Path
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session
 
 
@@ -26,6 +26,19 @@ DB_PATH = DATA_DIR / "nutricion.db"
 
 # Motor de conexión a la base de datos local
 engine = create_engine(f"sqlite:///{DB_PATH}", echo=False)
+
+
+@event.listens_for(engine, "connect")
+def _activar_foreign_keys(conexion_dbapi, _registro_conexion) -> None:
+    """
+    SQLite no aplica FOREIGN KEY por defecto — sin esto, los ondelete=
+    "CASCADE"/"RESTRICT" declarados en los modelos son decorativos: nunca
+    se ejecutaban. Hay que activarlo en cada conexión nueva (es una PRAGMA
+    de sesión, no persiste en el archivo).
+    """
+    cursor = conexion_dbapi.cursor()
+    cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.close()
 
 
 class Base(DeclarativeBase):
@@ -232,6 +245,27 @@ def migrar_fichas_a_documentos() -> int:
                 "VALUES (?, ?, ?, ?)",
                 (ing_id, nombre_archivo, ruta, "Ficha Técnica"))
     return len(filas)
+
+
+def asegurar_tipos_cambio() -> list[str]:
+    """
+    Crea las filas faltantes de TipoCambio para CLP/USD/EUR — requiere que
+    la tabla ya exista (create_all corrido antes). CLP siempre vale 1.0
+    (ancla); USD/EUR nacen en 1.0 como placeholder explícito para que
+    alguien de planta los actualice — no se inventa una tasa de mercado
+    aquí. Idempotente — no pisa una tasa que ya se haya editado. Retorna
+    las monedas creadas, para log.
+    """
+    from src.models.tipo_cambio import TipoCambio, MONEDAS
+    creadas: list[str] = []
+    with Session(engine) as s:
+        for moneda in MONEDAS:
+            if s.get(TipoCambio, moneda) is None:
+                s.add(TipoCambio(moneda=moneda, tasa_clp=1.0))
+                creadas.append(moneda)
+        if creadas:
+            s.commit()
+    return creadas
 
 
 def asegurar_configuracion_global() -> bool:

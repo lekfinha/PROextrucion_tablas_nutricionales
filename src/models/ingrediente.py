@@ -5,6 +5,7 @@ from sqlalchemy import (String, Float, Integer, Boolean, DateTime, Date, JSON,
                         Text, UniqueConstraint, ForeignKey)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from src.database import Base
+from src.models.tipo_cambio import costo_neto_compra_clp
 
 if TYPE_CHECKING:
     from src.models.micronutriente import IngredienteMicronutriente
@@ -48,7 +49,19 @@ class Ingrediente(Base):
     nombre: Mapped[str] = mapped_column(String)
     fabricante: Mapped[str] = mapped_column(String, default="Genérico")
     critico: Mapped[bool] = mapped_column(Boolean, default=False)
+    # costo_kg: precio de compra por unidad_compra, en `moneda` (hoy siempre
+    # kg/CLP por defecto — eso es exactamente lo que ya se venía cargando a
+    # mano, así que costo_neto_unidad_base_clp() da lo mismo que costo_kg
+    # para todo ingrediente existente). Ver src.models.tipo_cambio.
     costo_kg: Mapped[float] = mapped_column(Float, default=0.0)
+    codigo_sku: Mapped[str | None] = mapped_column(
+        String, nullable=True, default=None, unique=True)
+    unidad_base: Mapped[str] = mapped_column(String, default="kg", server_default="'kg'")
+    unidad_compra: Mapped[str] = mapped_column(String, default="kg", server_default="'kg'")
+    factor_conversion_compra: Mapped[float] = mapped_column(
+        Float, default=1.0, server_default="1.0")
+    merma_compra_pct: Mapped[float] = mapped_column(Float, default=0.0, server_default="0.0")
+    moneda: Mapped[str] = mapped_column(String, default="CLP", server_default="'CLP'")
     # g/ml — para ingredientes cuya ficha reporta la tabla nutricional por
     # 100 ml (aceites, jarabes, concentrados...) en vez de por 100 g. Se usa
     # solo como ayuda de conversión en el formulario de ingreso; lo que se
@@ -151,6 +164,17 @@ class Ingrediente(Base):
     @property
     def id_unico(self) -> str:
         return f"{self.nombre} - {self.fabricante}"
+
+    def costo_neto_unidad_base_clp(self, tipos_cambio: dict[str, float] | None = None) -> float:
+        """
+        Costo neto por unidad_base, en CLP, considerando conversión de
+        unidad de compra, merma de compra y tipo de cambio vigente. Para
+        cualquier ingrediente con los valores por defecto (kg/kg, factor
+        1.0, merma 0%, CLP) da exactamente costo_kg — ver nota de la
+        columna. `tipos_cambio`: ver src.models.tipo_cambio.
+        """
+        return costo_neto_compra_clp(self.costo_kg, self.factor_conversion_compra,
+                                     self.merma_compra_pct, self.moneda, tipos_cambio)
 
     @property
     def azucares_anadidos_g(self) -> float:
