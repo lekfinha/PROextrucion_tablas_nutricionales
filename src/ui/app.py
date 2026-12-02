@@ -1686,6 +1686,7 @@ class AppNutricion(tk.Tk):
         self._tree_explorador.bind("<<TreeviewSelect>>", self._on_seleccion_arbol)
         self._tree_explorador.bind("<Double-1>", self._on_abrir_arbol)
         self._tree_explorador.bind("<Return>", self._on_abrir_arbol)
+        self._tree_explorador.bind("<Delete>", lambda e: self._eliminar_seleccionado())
 
         self._poblar_arbol()
 
@@ -1765,7 +1766,13 @@ class AppNutricion(tk.Tk):
             self.mostrar_vista_normativas_vacia()
 
     def _eliminar_seleccionado(self):
-        """Botón global de la barra superior: borra lo que esté seleccionado en el árbol."""
+        """
+        Botón global de la barra superior y tecla Supr sobre el árbol:
+        borra lo que esté seleccionado. Un Ingrediente usado en alguna
+        receta (Producto o Borrador) no se puede eliminar — se bloquea con
+        aviso en vez de dejar referencias rotas (la FK es RESTRICT, pero
+        SQLite no la aplica en este motor sin PRAGMA foreign_keys).
+        """
         sel = self._seleccion_actual
         if not sel or sel[0] not in ("ingrediente", "producto"):
             messagebox.showinfo("Eliminar",
@@ -1773,11 +1780,30 @@ class AppNutricion(tk.Tk):
             return
         kind, id_ = sel
         etiqueta = "Ingrediente" if kind == "ingrediente" else "Producto"
+        if kind == "ingrediente":
+            with Session(engine) as s:
+                usos = (s.query(Producto.nombre)
+                       .join(RecetaIngrediente, RecetaIngrediente.producto_id == Producto.id)
+                       .filter(RecetaIngrediente.ingrediente_id == id_)
+                       .distinct().all())
+            if usos:
+                nombres = ", ".join(sorted(n for (n,) in usos))
+                messagebox.showwarning(
+                    "No se puede eliminar",
+                    f"Este ingrediente está en uso en: {nombres}.\n\n"
+                    "Quítalo de esas recetas antes de eliminarlo.")
+                return
+        modelo = Ingrediente if kind == "ingrediente" else Producto
+        with Session(engine) as s:
+            obj_actual = s.get(modelo, id_)
+            if obj_actual is None:
+                return
+            nombre_actual = obj_actual.nombre
         if not messagebox.askyesno("Confirmar eliminación",
-                                   f"¿Eliminar este {etiqueta}?\n\nEsta acción es irreversible."):
+                                   f"¿Está seguro de eliminar permanentemente el {etiqueta.lower()} "
+                                   f"'{nombre_actual}'?\n\nEsta acción es irreversible."):
             return
         try:
-            modelo = Ingrediente if kind == "ingrediente" else Producto
             with Session(engine) as s:
                 obj = s.get(modelo, id_)
                 if obj:
@@ -3016,6 +3042,7 @@ class AppNutricion(tk.Tk):
             preparar_volver=lambda: self._prod_preparar_volver_editor(modo, prod_id),
             permutar_factory=lambda tipo, comp_id, ruta: lambda: self._prod_permutar_componente(
                 ruta or (f"{tipo}:{comp_id}",)))
+        self._prod_tree_receta.bind("<Delete>", self._prod_quitar_comp_evento)
 
         fc = tk.Frame(lf2, bg=COLOR_BG)
         fc.pack(fill="x", padx=8, pady=(2, 8))
@@ -3929,13 +3956,34 @@ class AppNutricion(tk.Tk):
         self._prod_e_pct.icursor(tk.END)
 
     def _prod_quitar_comp(self):
+        """
+        Quita de la receta las filas seleccionadas (una o varias — el botón
+        🗑️ y la tecla Supr comparten esta misma función). Sin confirmación
+        bloqueante: el historial Deshacer/Rehacer ya cubre un borrado por
+        error. Tras quitar, deja seleccionada la fila que quedó en el mismo
+        lugar (o la última, si se borró el final) para poder seguir
+        navegando/borrando con el teclado sin soltar el foco.
+        """
         sel = self._prod_tree_receta.selection()
         if not sel:
-            messagebox.showerror("Sin selección", "Selecciona una fila para quitar.")
+            messagebox.showerror("Sin selección", "Selecciona una o más filas para quitar.")
             return
         self._prod_registrar_historial()
-        del self._prod_receta[int(sel[0])]
+        indices = sorted(int(iid) for iid in sel)
+        primer_indice = indices[0]
+        for idx in reversed(indices):
+            del self._prod_receta[idx]
         self._prod_refrescar_tree_receta()
+        if self._prod_receta:
+            iid_siguiente = str(min(primer_indice, len(self._prod_receta) - 1))
+            self._prod_tree_receta.selection_set(iid_siguiente)
+            self._prod_tree_receta.focus(iid_siguiente)
+        self._prod_tree_receta.focus_set()
+
+    def _prod_quitar_comp_evento(self, event):
+        """Tecla Supr sobre la tabla de receta: quita igual que el botón 🗑️."""
+        self._prod_quitar_comp()
+        return "break"
 
     def _prod_refrescar_tree_costos(self):
         for item in self._prod_tree_costos.get_children():
