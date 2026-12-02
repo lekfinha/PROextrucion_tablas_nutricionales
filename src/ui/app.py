@@ -13,7 +13,7 @@ from tkinter import ttk, messagebox, filedialog, simpledialog
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.exc import IntegrityError
 from src.database import engine
-from src.models.ingrediente import Ingrediente
+from src.models.ingrediente import Ingrediente, IngredienteDocumento
 from src.models.producto import (Producto, RecetaIngrediente, RecetaProducto,
                                   CostoOperativo, NUTRIENTES, ETIQUETAS_NUTRIENTES,
                                   TIPOS_ALIMENTO, clonar_version, arbol_contiene)
@@ -210,6 +210,13 @@ class AppNutricion(tk.Tk):
             if filtradas:
                 try:
                     combo.tk.eval(f"ttk::combobox::Post {combo}")
+                    # El popdown es una ventana propia que recién le roba el
+                    # foco al Entry al terminar de mapearse — update_idletasks
+                    # fuerza ese mapeo ahora mismo para devolverle el foco
+                    # enseguida, sin tocar cursor/selección, en vez de que
+                    # cada tecla obligue a volver a hacer clic para seguir.
+                    combo.update_idletasks()
+                    combo.focus_set()
                 except Exception:
                     pass
 
@@ -362,10 +369,12 @@ class AppNutricion(tk.Tk):
 
     def _mostrar_selector_reemplazo(self, excluir_tipo, excluir_id, validar_ciclo=None):
         """
-        Modal bloqueante para "Permutar componente": buscador en tiempo
-        real + filtro por tipo sobre el catálogo (mismo formato/categoría
-        que _opciones_componentes), excluyendo el propio componente que se
-        está reemplazando.
+        Modal bloqueante para "Permutar componente": la MISMA estructura de
+        árbol que el explorador principal (Ingredientes agrupados por
+        categoría; Productos en Vendibles/Uso Interno, también por
+        categoría — Borradores no aparece porque no son elegibles como
+        componente), con buscador en tiempo real encima. Excluye el propio
+        componente que se está reemplazando (no consigo mismo).
 
         `validar_ciclo(comp_id) -> str|None`: solo se invoca si el elegido
         es un Producto — si retorna un mensaje, se muestra como error y el
@@ -373,70 +382,91 @@ class AppNutricion(tk.Tk):
 
         Retorna (tipo, id, nombre) o None si se cancela.
         """
-        opciones_todas = {
-            etiqueta: datos for etiqueta, datos in self._opciones_componentes().items()
-            if not (datos[0] == excluir_tipo and datos[1] == excluir_id)
-        }
+        with Session(engine) as s:
+            ingredientes_validos = [
+                i for i in s.query(Ingrediente).order_by(Ingrediente.nombre).all()
+                if not (excluir_tipo == "ingrediente" and i.id == excluir_id)]
+            productos_validos = [
+                p for p in self._productos_catalogo(s, incluir_borradores=False)
+                if not (excluir_tipo == "producto" and p.id == excluir_id)]
+            for i in ingredientes_validos:
+                _ = i.categoria
+            for p in productos_validos:
+                _ = p.categoria
+
+        mapa_items: dict[str, tuple[str, int, str]] = {}   # iid de hoja -> (tipo, id, nombre)
 
         ventana = tk.Toplevel(self)
         ventana.title("Permutar componente")
-        ventana.geometry("520x480")
+        ventana.geometry("520x560")
         ventana.config(bg=COLOR_BG)
         ventana.transient(self)
+        ventana.wait_visibility()
         ventana.grab_set()
 
         tk.Label(ventana, text="Reemplazar por:", font=FONT_TITULO, bg=COLOR_BG).pack(
             anchor="w", padx=15, pady=(14, 4))
 
-        fila_filtro = tk.Frame(ventana, bg=COLOR_BG)
-        fila_filtro.pack(fill="x", padx=15, pady=(0, 6))
-        tipo_var = tk.StringVar(value="todos")
-
         e_buscar = tk.Entry(ventana, font=FONT_NORMAL, relief="solid", bd=1)
         e_buscar.pack(fill="x", padx=15, pady=(0, 6))
 
-        frame_lista = tk.Frame(ventana, bg=COLOR_BG)
-        frame_lista.pack(fill="both", expand=True, padx=15, pady=(0, 8))
-        lista_w = tk.Listbox(frame_lista, font=FONT_NORMAL, activestyle="none",
-                             selectbackground=COLOR_ACENTO)
-        sb = ttk.Scrollbar(frame_lista, orient="vertical", command=lista_w.yview)
-        lista_w.configure(yscrollcommand=sb.set)
-        lista_w.pack(side="left", fill="both", expand=True)
+        frame_arbol = tk.Frame(ventana, bg=COLOR_BG)
+        frame_arbol.pack(fill="both", expand=True, padx=15, pady=(0, 8))
+        tree = ttk.Treeview(frame_arbol, show="tree", selectmode="browse")
+        sb = ttk.Scrollbar(frame_arbol, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
-        etiquetas_filtradas: list[str] = []
+        def _quitar_si_vacio(nodo):
+            if not tree.get_children(nodo):
+                tree.delete(nodo)
+
+        def _reconstruir(filtro=""):
+            tree.delete(*tree.get_children())
+            mapa_items.clear()
+            f = filtro.strip().lower()
+
+            nodo_ing = tree.insert("", "end", text="📦 Ingredientes", open=bool(f))
+            ings = [i for i in ingredientes_validos
+                   if not f or f in i.nombre.lower() or f in (i.fabricante or "").lower()]
+            for iid, i in self._insertar_agrupado_por_categoria(
+                    tree, nodo_ing, ings, lambda i: f"{i.nombre} — {i.fabricante}", bool(f)):
+                mapa_items[iid] = ("ingrediente", i.id, i.id_unico)
+
+            nodo_prod = tree.insert("", "end", text="🧪 Productos", open=bool(f))
+            nodo_vend = tree.insert(nodo_prod, "end", text="✅ Productos Vendibles", open=bool(f))
+            nodo_interno = tree.insert(nodo_prod, "end",
+                                       text="🔧 Preparaciones / Uso Interno", open=bool(f))
+            prods = [p for p in productos_validos if not f or f in p.nombre.lower()]
+            for iid, p in self._insertar_agrupado_por_categoria(
+                    tree, nodo_vend, [p for p in prods if p.es_vendible],
+                    lambda p: p.nombre, bool(f)):
+                mapa_items[iid] = ("producto", p.id, p.nombre)
+            for iid, p in self._insertar_agrupado_por_categoria(
+                    tree, nodo_interno, [p for p in prods if not p.es_vendible],
+                    lambda p: p.nombre, bool(f)):
+                mapa_items[iid] = ("producto", p.id, p.nombre)
+
+            if f:   # con texto buscado: las ramas que quedaron sin nada se ocultan
+                _quitar_si_vacio(nodo_vend)
+                _quitar_si_vacio(nodo_interno)
+                _quitar_si_vacio(nodo_prod)
+                _quitar_si_vacio(nodo_ing)
 
         def _filtrar(_event=None):
-            texto = e_buscar.get().strip().lower()
-            tipo_sel = tipo_var.get()
-            etiquetas_filtradas.clear()
-            lista_w.delete(0, tk.END)
-            for etiqueta, datos in sorted(opciones_todas.items(), key=lambda kv: kv[0].lower()):
-                if tipo_sel != "todos" and datos[0] != tipo_sel:
-                    continue
-                if texto and texto not in etiqueta.lower():
-                    continue
-                etiquetas_filtradas.append(etiqueta)
-                lista_w.insert(tk.END, etiqueta)
-
-        for valor, etiqueta in (("todos", "Todos"), ("ingrediente", "Ingredientes"),
-                                ("producto", "Productos")):
-            tk.Radiobutton(fila_filtro, text=etiqueta, variable=tipo_var, value=valor,
-                           font=FONT_NORMAL, bg=COLOR_BG, fg=COLOR_TEXTO,
-                           selectcolor="#FFFFFF", activebackground=COLOR_BG,
-                           command=_filtrar).pack(side="left", padx=(0, 10))
+            _reconstruir(e_buscar.get())
 
         e_buscar.bind("<KeyRelease>", _filtrar)
-        _filtrar()
+        _reconstruir()
 
         resultado = {"valor": None}
 
         def _confirmar(_event=None):
-            sel = lista_w.curselection()
-            if not sel:
-                return
-            etiqueta = etiquetas_filtradas[sel[0]]
-            tipo, comp_id, nombre = opciones_todas[etiqueta]
+            sel = tree.selection()
+            if not sel or sel[0] not in mapa_items:
+                return   # nada seleccionado o es una carpeta: no hay nada que confirmar
+            tipo, comp_id, nombre = mapa_items[sel[0]]
             if tipo == "producto" and validar_ciclo is not None:
                 error = validar_ciclo(comp_id)
                 if error:
@@ -445,12 +475,12 @@ class AppNutricion(tk.Tk):
             resultado["valor"] = (tipo, comp_id, nombre)
             ventana.destroy()
 
-        lista_w.bind("<Double-1>", _confirmar)
+        tree.bind("<Double-1>", _confirmar)
 
         fila_botones = tk.Frame(ventana, bg=COLOR_BG)
         fila_botones.pack(fill="x", padx=15, pady=(0, 12))
         self._boton(fila_botones, "Cancelar", ventana.destroy, ancho=14).pack(side="left")
-        self._boton(fila_botones, "✓ Reemplazar", _confirmar,
+        self._boton(fila_botones, "✓ Permutar", _confirmar,
                    color_bg=COLOR_EXITO, color_fg="white", ancho=16).pack(side="right")
 
         self.wait_window(ventana)
@@ -469,6 +499,7 @@ class AppNutricion(tk.Tk):
         ventana.title("Guardar cambio")
         ventana.config(bg=COLOR_BG)
         ventana.transient(self)
+        ventana.wait_visibility()
         ventana.grab_set()
         tk.Label(ventana, text=f"¿Cómo guardar el cambio en '{nombre_dueño}'?",
                 font=FONT_NORMAL, bg=COLOR_BG, wraplength=420,
@@ -493,6 +524,44 @@ class AppNutricion(tk.Tk):
         self.wait_window(ventana)
         return resultado["valor"]
 
+    def _preguntar_destino_definitivo(self, nombre_producto) -> bool | None:
+        """
+        Modal bloqueante al guardar en definitiva un Producto que venía de
+        Borradores: exige elegir destino antes de dejar Borradores, en vez
+        de caer en silencio al valor que tuviera el checkbox del formulario.
+        Retorna True (Vendible) | False (Uso Interno) | None (canceló).
+        """
+        ventana = tk.Toplevel(self)
+        ventana.title("Destino del producto")
+        ventana.config(bg=COLOR_BG)
+        ventana.transient(self)
+        ventana.wait_visibility()
+        ventana.grab_set()
+        tk.Label(ventana,
+                text=f"'{nombre_producto}' sale de Borradores. ¿Es un Producto Vendible "
+                     "(Producto Terminado) o de Uso Interno?",
+                font=FONT_NORMAL, bg=COLOR_BG, wraplength=420,
+                justify="left").pack(padx=15, pady=(14, 10))
+
+        resultado = {"valor": None}
+
+        def _elegir(valor):
+            resultado["valor"] = valor
+            ventana.destroy()
+
+        fila = tk.Frame(ventana, bg=COLOR_BG)
+        fila.pack(padx=15, pady=(0, 14))
+        self._boton(fila, "Cancelar", ventana.destroy, ancho=12).pack(side="left", padx=4)
+        self._boton(fila, "Uso Interno", lambda: _elegir(False), ancho=14
+                   ).pack(side="left", padx=4)
+        self._boton(fila, "✅ Vendible", lambda: _elegir(True),
+                   color_bg=COLOR_EXITO, color_fg="white", ancho=14).pack(side="left", padx=4)
+
+        ventana.update_idletasks()
+        ventana.geometry(f"{max(ventana.winfo_reqwidth() + 20, 460)}x{ventana.winfo_reqheight()}")
+        self.wait_window(ventana)
+        return resultado["valor"]
+
     def _mostrar_dialogo_rapido_objetivo(self, nombre_nutriente, valor_actual_total,
                                          nombre_componente, pct_actual_componente,
                                          on_confirmar, event=None):
@@ -507,6 +576,7 @@ class AppNutricion(tk.Tk):
         ventana.title("Buscar Objetivo")
         ventana.config(bg=COLOR_BG)
         ventana.transient(self)
+        ventana.wait_visibility()
         ventana.grab_set()
         if event is not None:
             ventana.geometry(f"+{max(event.x_root - 20, 0)}+{max(event.y_root - 20, 0)}")
@@ -553,16 +623,23 @@ class AppNutricion(tk.Tk):
         ventana.update_idletasks()
         ventana.geometry(f"{max(ventana.winfo_reqwidth() + 20, 380)}x{ventana.winfo_reqheight()}")
 
-    def _productos_catalogo(self, s) -> list[Producto]:
+    def _productos_catalogo(self, s, incluir_borradores: bool = True) -> list[Producto]:
         """
         Un Producto por familia — el de mayor version_numero ("activa" por
         defecto) — para el árbol explorador y el selector de componentes.
         Las versiones anteriores quedan encapsuladas: solo se navegan desde
         el selector de versión de su propia ficha/editor, no aparecen
         sueltas en estas listas (evita ensuciar el catálogo principal).
+
+        `incluir_borradores=False`: para el selector de componentes de una
+        receta — un borrador (suma de % puede no ser 100%, puede borrarse
+        en cualquier momento) no debería poder usarse como ingrediente de
+        OTRO producto todavía.
         """
         activa_por_familia: dict[int, Producto] = {}
         for p in s.query(Producto).all():
+            if not incluir_borradores and p.es_borrador:
+                continue
             actual = activa_por_familia.get(p.familia_id)
             if actual is None or p.version_numero > actual.version_numero:
                 activa_por_familia[p.familia_id] = p
@@ -592,7 +669,7 @@ class AppNutricion(tk.Tk):
                 excluido = s.get(Producto, excluir_prod_id)
                 if excluido is not None:
                     familia_excluida = excluido.familia_id
-            for p in self._productos_catalogo(s):
+            for p in self._productos_catalogo(s, incluir_borradores=False):
                 if p.familia_id == familia_excluida:
                     continue
                 cat = p.categoria.nombre if p.categoria else "Sin categoría"
@@ -764,6 +841,7 @@ class AppNutricion(tk.Tk):
         ventana.geometry("420x420")
         ventana.config(bg=COLOR_BG)
         ventana.transient(self)
+        ventana.wait_visibility()
         ventana.grab_set()
 
         tk.Label(ventana, text="Categorías", font=FONT_TITULO, bg=COLOR_BG).pack(
@@ -845,6 +923,7 @@ class AppNutricion(tk.Tk):
         ventana.geometry("560x680")
         ventana.config(bg=COLOR_BG)
         ventana.transient(self)
+        ventana.wait_visibility()
         ventana.grab_set()
 
         tk.Label(ventana, text="Configuración Global de Planta", font=FONT_TITULO,
@@ -1636,16 +1715,24 @@ class AppNutricion(tk.Tk):
         nodo_vend = tree.insert(nodo_prod, "end", text="✅ Productos Vendibles", open=bool(f))
         nodo_interno = tree.insert(nodo_prod, "end", text="🔧 Preparaciones / Uso Interno",
                                    open=bool(f))
+        nodo_borradores = tree.insert(nodo_prod, "end", text="📝 Borradores", open=bool(f))
         with Session(engine) as s:
             productos = [p for p in self._productos_catalogo(s)
                         if not f or f in p.nombre.lower()]
-            vendibles = [p for p in productos if p.es_vendible]
-            internos = [p for p in productos if not p.es_vendible]
+            # Un borrador se agrupa aparte sin importar si ya marcó Vendible
+            # o Uso Interno — esa clasificación recién cuenta cuando se
+            # guarda en definitiva y sale de Borradores.
+            borradores = [p for p in productos if p.es_borrador]
+            vendibles = [p for p in productos if not p.es_borrador and p.es_vendible]
+            internos = [p for p in productos if not p.es_borrador and not p.es_vendible]
             for iid, p in self._insertar_agrupado_por_categoria(
                     tree, nodo_vend, vendibles, lambda p: p.nombre, bool(f)):
                 self._tree_nodos[iid] = ("producto", p.id)
             for iid, p in self._insertar_agrupado_por_categoria(
                     tree, nodo_interno, internos, lambda p: p.nombre, bool(f)):
+                self._tree_nodos[iid] = ("producto", p.id)
+            for iid, p in self._insertar_agrupado_por_categoria(
+                    tree, nodo_borradores, borradores, lambda p: p.nombre, bool(f)):
                 self._tree_nodos[iid] = ("producto", p.id)
 
         nodo_norm = tree.insert("", "end", text="📋 Normativas")
@@ -1750,6 +1837,7 @@ class AppNutricion(tk.Tk):
             info = [
                 ("Costo por kg", f"${ing.costo_kg:,.2f}"),
                 ("Crítico",      "Sí" if ing.critico else "No"),
+                ("Densidad",     f"{ing.densidad:g} g/ml" if ing.densidad is not None else "—"),
             ]
             for etiqueta, valor in info:
                 fila = tk.Frame(lf, bg=COLOR_BG)
@@ -1778,11 +1866,21 @@ class AppNutricion(tk.Tk):
                 tk.Label(fila, text=valor, font=FONT_NORMAL, bg=COLOR_BG,
                         anchor="w").pack(side="left")
 
-            fila_pdf = tk.Frame(lf_tz, bg=COLOR_BG)
-            fila_pdf.pack(fill="x", padx=8, pady=2)
-            tk.Label(fila_pdf, text="Ficha técnica (PDF):", font=FONT_NORMAL, bg=COLOR_BG,
+            fila_doc_cab = tk.Frame(lf_tz, bg=COLOR_BG)
+            fila_doc_cab.pack(fill="x", padx=8, pady=(2, 0))
+            tk.Label(fila_doc_cab, text="Documentos adjuntos:", font=FONT_NORMAL, bg=COLOR_BG,
                     width=20, anchor="w").pack(side="left")
-            self._construir_enlace_pdf(fila_pdf, ing.ruta_pdf_ficha)
+            if not ing.documentos:
+                tk.Label(fila_doc_cab, text="Sin documentos adjuntos", font=FONT_NORMAL,
+                        bg=COLOR_BG, fg="#757575", anchor="w").pack(side="left")
+            for doc in ing.documentos:
+                fila_doc = tk.Frame(lf_tz, bg=COLOR_BG)
+                fila_doc.pack(fill="x", padx=8, pady=1)
+                tk.Label(fila_doc, text="", width=20).pack(side="left")
+                if doc.etiqueta_tipo:
+                    tk.Label(fila_doc, text=f"[{doc.etiqueta_tipo}] ", font=FONT_PEQUEÑA,
+                            bg=COLOR_BG, fg="#757575").pack(side="left")
+                self._construir_enlace_archivo(fila_doc, doc.nombre_archivo, doc.ruta_archivo)
 
             # ── Pestaña 2: Macronutrientes (por 100 g) ──
             tab2_outer, tab2, _ = self._crear_scroll_frame(notebook)
@@ -2035,13 +2133,22 @@ class AppNutricion(tk.Tk):
             matriz_w.pack(fill="x", padx=8, pady=8)
             _redibujar_matriz_detalle()
 
-    def mostrar_formulario(self, modo, ing_id=None):
+    def mostrar_formulario(self, modo, ing_id=None, volver_a=None, on_guardado=None):
+        """
+        `volver_a`/`on_guardado`: para abrir este formulario desde OTRA
+        pantalla con contexto propio (p.ej. "+ Nuevo ingrediente" dentro de
+        una receta) — `volver_a` reemplaza el destino por defecto del botón
+        "← Volver" (cancelar) y `on_guardado(ing_id_final)` reemplaza la
+        navegación por defecto tras guardar con éxito. Si no se pasan, el
+        comportamiento es el de siempre (explorador / detalle del ingrediente).
+        """
         self.limpiar_pantalla()
         self._critico_var = tk.BooleanVar(value=False)
         self._cafeina_var = tk.BooleanVar(value=False)
         self._azucar_anadido_var = tk.BooleanVar(value=False)
         self._categoria_var = tk.StringVar(value=SIN_CATEGORIA)
         self._unidad_vida_util = self._config_global()["unidad_vida_util"]
+        self._ing_on_guardado = on_guardado
         titulos = {
             "crear_nuevo":           "Nuevo Ingrediente",
             "crear_desde_existente": "Clonar Ingrediente",
@@ -2050,8 +2157,8 @@ class AppNutricion(tk.Tk):
 
         # Al crear/clonar vuelve al explorador; al modificar vuelve al
         # detalle de este ingrediente — edición in-place, no a un listado.
-        destino = (self.mostrar_menu_principal if ing_id is None
-                   else lambda: self.mostrar_detalle_ingrediente(ing_id))
+        destino = volver_a or (self.mostrar_menu_principal if ing_id is None
+                               else lambda: self.mostrar_detalle_ingrediente(ing_id))
         self._cabecera(
             titulos[modo], destino,
             [("💾  Guardar Ingrediente", lambda: self.guardar_ingrediente(modo),
@@ -2109,6 +2216,8 @@ class AppNutricion(tk.Tk):
                      fg=COLOR_TEXTO, width=26, anchor="w").pack(side="left")
             entry = tk.Entry(row, font=FONT_NORMAL, relief="solid", bd=1)
             entry.pack(side="right", expand=True, fill="x")
+            if key == "fabricante" and modo == "crear_nuevo":
+                entry.insert(0, "Genérico")
             self.entries[key] = entry
 
         # Trazabilidad: fecha de ingreso de la ficha, PDF y vida útil
@@ -2122,14 +2231,16 @@ class AppNutricion(tk.Tk):
         self._e_fecha_ingreso = tk.Entry(row_fv, font=FONT_NORMAL, relief="solid", bd=1)
         self._e_fecha_ingreso.pack(side="right", expand=True, fill="x")
 
-        row_pdf = tk.Frame(tab1, bg=COLOR_BG)
-        row_pdf.pack(fill="x", pady=3, padx=4)
-        tk.Label(row_pdf, text="Ficha técnica (PDF):", font=FONT_NORMAL,
+        self._ing_documentos: list[dict] = []
+        row_doc_cab = tk.Frame(tab1, bg=COLOR_BG)
+        row_doc_cab.pack(fill="x", pady=(3, 0), padx=4)
+        tk.Label(row_doc_cab, text="Documentos adjuntos:", font=FONT_NORMAL,
                  bg=COLOR_BG, width=26, anchor="w").pack(side="left")
-        self._e_pdf_path = tk.Entry(row_pdf, font=FONT_NORMAL, relief="solid", bd=1)
-        self._e_pdf_path.pack(side="left", expand=True, fill="x")
-        self._boton(row_pdf, "📂", lambda: self._seleccionar_pdf(),
-                    ancho=4).pack(side="right", padx=4)
+        self._boton(row_doc_cab, "+ Adjuntar archivo", self._ing_adjuntar_archivos,
+                    ancho=18).pack(side="left")
+        self._frame_documentos = tk.Frame(tab1, bg=COLOR_BG)
+        self._frame_documentos.pack(fill="x", pady=(2, 3), padx=4)
+        self._refrescar_documentos()
 
         row_mc = tk.Frame(tab1, bg=COLOR_BG)
         row_mc.pack(fill="x", pady=3, padx=4)
@@ -2142,6 +2253,31 @@ class AppNutricion(tk.Tk):
         tab2_outer, tab2, _ = self._crear_scroll_frame(notebook)
         notebook.add(tab2_outer, text="Macronutrientes")
 
+        self._modo_ingreso_var = tk.StringVar(value="100g")
+        self._entries_preview: dict[str, tk.Label] = {}
+
+        fila_densidad = tk.Frame(tab2, bg=COLOR_BG)
+        fila_densidad.pack(fill="x", pady=(4, 2), padx=4)
+        tk.Label(fila_densidad, text="Densidad (g/ml):", font=FONT_NORMAL, bg=COLOR_BG,
+                 width=26, anchor="w").pack(side="left")
+        self._e_densidad = tk.Entry(fila_densidad, font=FONT_NORMAL, relief="solid",
+                                    bd=1, width=10)
+        self._e_densidad.insert(0, "1.00")
+        self._e_densidad.pack(side="left")
+        self._e_densidad.bind("<KeyRelease>", lambda e: self._ing_refrescar_previsualizacion())
+
+        fila_modo = tk.Frame(tab2, bg=COLOR_BG)
+        fila_modo.pack(fill="x", pady=(0, 6), padx=4)
+        tk.Label(fila_modo, text="Base de ingreso de la tabla:", font=FONT_NORMAL, bg=COLOR_BG,
+                 width=26, anchor="w").pack(side="left")
+        for valor, etiqueta in (("100g", "Por 100 g"), ("100ml", "Por 100 ml")):
+            tk.Radiobutton(fila_modo, text=etiqueta, variable=self._modo_ingreso_var,
+                           value=valor, font=FONT_NORMAL, bg=COLOR_BG, fg=COLOR_TEXTO,
+                           selectcolor="#FFFFFF", activebackground=COLOR_BG,
+                           command=self._ing_refrescar_previsualizacion
+                           ).pack(side="left", padx=(0, 10))
+        self._separador(tab2)
+
         for key, (label_text, _) in self.campos_formulario.items():
             if key in ("nombre", "fabricante", "costo_kg"):
                 continue
@@ -2149,8 +2285,14 @@ class AppNutricion(tk.Tk):
             row.pack(fill="x", pady=3, padx=4)
             tk.Label(row, text=label_text, font=FONT_NORMAL, bg=COLOR_BG,
                      fg=COLOR_TEXTO, width=26, anchor="w").pack(side="left")
+            if key != "humedad_porcentaje":
+                lbl_preview = tk.Label(row, text="", font=FONT_PEQUEÑA, bg=COLOR_BG,
+                                       fg="#757575", width=14, anchor="e")
+                lbl_preview.pack(side="right")
+                self._entries_preview[key] = lbl_preview
             entry = tk.Entry(row, font=FONT_NORMAL, relief="solid", bd=1)
             entry.pack(side="right", expand=True, fill="x")
+            entry.bind("<KeyRelease>", lambda e: self._ing_refrescar_previsualizacion())
             self.entries[key] = entry
             if key == "azucares_totales_g":
                 row_az = tk.Frame(tab2, bg=COLOR_BG)
@@ -2354,47 +2496,115 @@ class AppNutricion(tk.Tk):
             self._entries_micro[m["id"]] = entry
             self._nombres_micro[m["id"]] = m["nombre"]
 
-    def _seleccionar_pdf(self):
-        path = filedialog.askopenfilename(
-            title="Seleccionar ficha técnica PDF",
-            filetypes=[("PDF", "*.pdf"), ("Todos", "*.*")],
+    TIPOS_DOCUMENTO = ["Ficha Técnica", "Info. Nutricional", "Análisis Lab"]
+
+    def _ing_adjuntar_archivos(self):
+        """'+ Adjuntar archivo': permite elegir varios PDFs/imágenes a la
+        vez — cada uno se agrega como un documento nuevo a la lista en
+        memoria, sin tipo asignado (se puede elegir después en su fila)."""
+        rutas = filedialog.askopenfilenames(
+            title="Adjuntar documentos (ficha técnica, info nutricional, análisis...)",
+            filetypes=[("PDF e imágenes", "*.pdf *.png *.jpg *.jpeg"),
+                      ("Todos", "*.*")],
             initialdir="data/fichas_tecnicas")
-        if path:
-            self._e_pdf_path.delete(0, tk.END)
-            self._e_pdf_path.insert(0, path)
+        if not rutas:
+            return
+        for ruta in rutas:
+            self._ing_documentos.append({
+                "id": None, "nombre_archivo": os.path.basename(ruta),
+                "ruta_archivo": ruta, "etiqueta_tipo": None,
+            })
             if not self._e_fecha_ingreso.get().strip():
                 from datetime import date
-                st = os.stat(path)
+                st = os.stat(ruta)
                 ts = getattr(st, "st_birthtime", st.st_mtime)
                 self._e_fecha_ingreso.insert(0, str(date.fromtimestamp(ts)))
+        self._refrescar_documentos()
 
-    def _construir_enlace_pdf(self, parent, ruta: str | None):
+    def _ing_quitar_documento(self, idx: int):
+        del self._ing_documentos[idx]
+        self._refrescar_documentos()
+
+    def _ing_etiqueta_documento_cambiada(self, idx: int, var: tk.StringVar):
+        self._ing_documentos[idx]["etiqueta_tipo"] = var.get().strip() or None
+
+    def _ing_refrescar_previsualizacion(self):
         """
-        Nombre del PDF de la ficha técnica como enlace clicable (abre con
-        el visor del sistema al hacer clic); si no hay ficha cargada,
-        un texto neutro en vez de un enlace roto.
+        En modo 'Por 100 ml': muestra junto a cada campo numérico (salvo
+        Humedad, que ya es un % sin dimensión de masa/volumen) el valor
+        equivalente por 100 g = valor_100ml / densidad, en tiempo real. En
+        modo 'Por 100 g' no hay nada que convertir — los campos ya son el
+        valor final — así que la columna de vista previa queda en blanco.
         """
-        if not ruta:
-            tk.Label(parent, text="Sin ficha técnica adjunta", font=FONT_NORMAL,
-                    bg=COLOR_BG, fg="#757575", anchor="w").pack(side="left")
+        if self._modo_ingreso_var.get() != "100ml":
+            for lbl in self._entries_preview.values():
+                lbl.config(text="")
             return
+        try:
+            densidad = float(self._e_densidad.get().strip().replace(",", ".") or "1.0")
+            if densidad <= 0:
+                raise ValueError
+        except ValueError:
+            for lbl in self._entries_preview.values():
+                lbl.config(text="⚠️ densidad inválida")
+            return
+        for key, lbl in self._entries_preview.items():
+            texto = self.entries[key].get().strip().replace(",", ".")
+            if not texto:
+                lbl.config(text="")
+                continue
+            try:
+                valor = float(texto)
+            except ValueError:
+                lbl.config(text="")
+                continue
+            lbl.config(text=f"≈ {valor / densidad:.4g} /100g")
+
+    def _refrescar_documentos(self):
+        """Redibuja la lista compacta de documentos adjuntos del formulario
+        de Ingrediente: nombre clicable + tipo (editable) + 🗑 por fila."""
+        for w in self._frame_documentos.winfo_children():
+            w.destroy()
+        if not self._ing_documentos:
+            tk.Label(self._frame_documentos, text="Sin documentos adjuntos",
+                    font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575",
+                    anchor="w").pack(anchor="w")
+            return
+        for idx, doc in enumerate(self._ing_documentos):
+            fila = tk.Frame(self._frame_documentos, bg=COLOR_BG)
+            fila.pack(fill="x", pady=1)
+            self._construir_enlace_archivo(fila, doc["nombre_archivo"], doc["ruta_archivo"])
+            var = tk.StringVar(value=doc["etiqueta_tipo"] or "")
+            combo = ttk.Combobox(fila, textvariable=var, values=self.TIPOS_DOCUMENTO,
+                                 font=FONT_PEQUEÑA, width=16)
+            combo.pack(side="left", padx=6)
+            combo.bind("<<ComboboxSelected>>",
+                      lambda e, i=idx, v=var: self._ing_etiqueta_documento_cambiada(i, v))
+            combo.bind("<FocusOut>",
+                      lambda e, i=idx, v=var: self._ing_etiqueta_documento_cambiada(i, v))
+            self._boton(fila, "🗑", lambda i=idx: self._ing_quitar_documento(i),
+                       color_bg=COLOR_PELIGRO, color_fg="white", ancho=3).pack(side="right")
+
+    def _construir_enlace_archivo(self, parent, nombre_archivo: str, ruta_archivo: str):
+        """Nombre de un documento adjunto como enlace clicable (abre con el
+        visor del sistema al hacer clic)."""
         fuente_subrayada = (FONT_NORMAL[0], FONT_NORMAL[1], "underline")
-        lbl = tk.Label(parent, text=f"📄 {os.path.basename(ruta)}", font=fuente_subrayada,
+        lbl = tk.Label(parent, text=f"📄 {nombre_archivo}", font=fuente_subrayada,
                       bg=COLOR_BG, fg=COLOR_ACENTO, cursor="hand2", anchor="w")
         lbl.pack(side="left")
-        lbl.bind("<Button-1>", lambda _e: self._abrir_pdf(ruta))
+        lbl.bind("<Button-1>", lambda _e: self._abrir_archivo(ruta_archivo))
 
-    def _abrir_pdf(self, ruta: str):
+    def _abrir_archivo(self, ruta: str):
         """
-        Abre `ruta` con el visor de PDF predeterminado del sistema
-        (os.startfile en Windows, open en macOS, xdg-open en Linux).
-        Verifica que el archivo exista antes de intentarlo — una ficha
-        movida o borrada avisa en vez de lanzar una excepción sin control.
+        Abre `ruta` con el visor predeterminado del sistema (os.startfile en
+        Windows, open en macOS, xdg-open en Linux). Verifica que el archivo
+        exista antes de intentarlo — un documento movido o borrado avisa en
+        vez de lanzar una excepción sin control.
         """
         if not os.path.isfile(ruta):
             messagebox.showwarning(
                 "Archivo no encontrado",
-                f"No se encontró el archivo de la ficha técnica en:\n{ruta}\n\n"
+                f"No se encontró el archivo en:\n{ruta}\n\n"
                 "Puede que se haya movido, renombrado o eliminado.")
             return
         try:
@@ -2431,9 +2641,17 @@ class AppNutricion(tk.Tk):
             self._e_fecha_ingreso.delete(0, tk.END)
             if ing.fecha_ingreso_ficha:
                 self._e_fecha_ingreso.insert(0, str(ing.fecha_ingreso_ficha))
-            self._e_pdf_path.delete(0, tk.END)
-            if ing.ruta_pdf_ficha:
-                self._e_pdf_path.insert(0, ing.ruta_pdf_ficha)
+            # Lo guardado en la BD siempre es por 100 g (ver densidad en el
+            # modelo) — al cargar, el modo de ingreso vuelve a "Por 100 g".
+            self._modo_ingreso_var.set("100g")
+            self._e_densidad.delete(0, tk.END)
+            self._e_densidad.insert(0, f"{ing.densidad:g}" if ing.densidad is not None else "1.00")
+            self._ing_refrescar_previsualizacion()
+            self._ing_documentos = [
+                {"id": d.id, "nombre_archivo": d.nombre_archivo,
+                 "ruta_archivo": d.ruta_archivo, "etiqueta_tipo": d.etiqueta_tipo}
+                for d in ing.documentos]
+            self._refrescar_documentos()
             self._e_vida_util.delete(0, tk.END)
             self._e_vida_util.insert(
                 0, self._dias_a_texto(ing.vida_util_dias, self._unidad_vida_util))
@@ -2497,9 +2715,20 @@ class AppNutricion(tk.Tk):
 
     def guardar_ingrediente(self, modo):
         try:
+            modo_ingreso = self._modo_ingreso_var.get()
+            densidad_str = self._e_densidad.get().strip().replace(",", ".")
+            try:
+                densidad = float(densidad_str) if densidad_str else 1.0
+                if densidad <= 0:
+                    raise ValueError()
+            except ValueError:
+                raise ValueError("La densidad debe ser un número mayor que 0.")
+
             datos = {}
             for key, (label_text, tipo_dato) in self.campos_formulario.items():
                 valor_str = self.entries[key].get().strip()
+                if key == "fabricante" and not valor_str:
+                    valor_str = "Genérico"
                 if not valor_str:
                     if tipo_dato is str:
                         raise ValueError(f"El campo '{label_text}' no puede estar vacío.")
@@ -2509,7 +2738,12 @@ class AppNutricion(tk.Tk):
                 valor = tipo_dato(valor_str)
                 if key in self._campos_en_fraccion and tipo_dato is float:
                     valor = valor / 100.0
+                elif modo_ingreso == "100ml" and tipo_dato is float and key != "costo_kg":
+                    # La ficha venía por 100 ml: lo que se guarda siempre es
+                    # por 100 g, para que receta/merma/Solver no cambien.
+                    valor = valor / densidad
                 datos[key] = valor
+            datos["densidad"] = densidad
             datos["critico"] = self._critico_var.get()
             datos["es_azucar_anadido"] = self._azucar_anadido_var.get()
             datos["categoria_id"] = self.mapa_categorias.get(self._categoria_var.get())
@@ -2521,9 +2755,6 @@ class AppNutricion(tk.Tk):
                 datos["fecha_ingreso_ficha"] = date.fromisoformat(fv_str)
             else:
                 datos["fecha_ingreso_ficha"] = None
-            pdf_str = self._e_pdf_path.get().strip()
-            if pdf_str:
-                datos["ruta_pdf_ficha"] = pdf_str
             datos["vida_util_dias"] = self._texto_a_dias(
                 self._e_vida_util.get(), self._unidad_vida_util)
 
@@ -2553,11 +2784,22 @@ class AppNutricion(tk.Tk):
                             IngredienteMicronutriente(micronutriente_id=mid,
                                                       cantidad_100g=cantidad))
                     s.add(ing)
+                # Reemplaza la lista completa de documentos (igual que la
+                # receta de un Producto): más simple que diferenciar
+                # altas/bajas/ediciones fila por fila.
+                ing.documentos = [
+                    IngredienteDocumento(nombre_archivo=d["nombre_archivo"],
+                                        ruta_archivo=d["ruta_archivo"],
+                                        etiqueta_tipo=d["etiqueta_tipo"])
+                    for d in self._ing_documentos]
                 s.commit()
                 ing_id_final = ing.id
 
             messagebox.showinfo("✅ Éxito", "Ingrediente guardado correctamente.")
-            self.mostrar_detalle_ingrediente(ing_id_final)
+            if self._ing_on_guardado is not None:
+                self._ing_on_guardado(ing_id_final)
+            else:
+                self.mostrar_detalle_ingrediente(ing_id_final)
         except ValueError as exc:
             messagebox.showerror("Error de validación", str(exc))
         except IntegrityError:
@@ -2612,7 +2854,9 @@ class AppNutricion(tk.Tk):
         volver = (self.mostrar_menu_principal if modo == 'crear'
                  else lambda: self.mostrar_detalle_producto(prod_id))
         acciones = [("💾  Guardar Producto", lambda: self._guardar_producto(modo, prod_id),
-                    {"color_bg": COLOR_EXITO, "color_fg": "white", "ancho": 22})]
+                    {"color_bg": COLOR_EXITO, "color_fg": "white", "ancho": 22}),
+                   ("📝 Guardar borrador", lambda: self._prod_guardar_borrador(modo, prod_id),
+                    {"ancho": 18})]
         if modo == 'editar':
             acciones.append(
                 ("🔀 Guardar como nueva versión",
@@ -2737,13 +2981,18 @@ class AppNutricion(tk.Tk):
         fa.pack(fill="x", padx=8, pady=(8, 4))
         tk.Label(fa, text="Componente:", font=FONT_PEQUEÑA, bg=COLOR_BG).pack(side="left")
         self._prod_combo_comp = self._combobox_buscable(
-            fa, sorted(self._prod_opciones, key=str.lower), lambda e: None)
+            fa, sorted(self._prod_opciones, key=str.lower), self._prod_comp_seleccionado)
         self._prod_combo_comp.pack(side="left", padx=4)
         tk.Label(fa, text="%:", font=FONT_PEQUEÑA, bg=COLOR_BG).pack(side="left")
         self._prod_e_pct = tk.Entry(fa, font=FONT_NORMAL, width=8, relief="solid", bd=1)
         self._prod_e_pct.pack(side="left", padx=4)
+        self._prod_e_pct.bind("<Return>", self._prod_agregar_comp_evento)
+        self._prod_e_pct.bind("<KP_Enter>", self._prod_agregar_comp_evento)
         self._boton(fa, "➕", self._prod_agregar_comp,
                     color_bg=COLOR_ACENTO, color_fg="white", ancho=4).pack(side="left")
+        self._boton(fa, "+ Nuevo ingrediente",
+                    lambda: self._prod_nuevo_ingrediente_rapido(modo, prod_id),
+                    ancho=18).pack(side="left", padx=(8, 0))
 
         ft = tk.Frame(lf2, bg=COLOR_BG)
         ft.pack(fill="x", padx=8, pady=2)
@@ -2807,7 +3056,7 @@ class AppNutricion(tk.Tk):
             "<KeyRelease>", lambda e: self._prod_actualizar_matriz())
 
         # ── Sección 2c: Buscar Objetivo (Goal Seek de una variable) ──
-        lf_gs = tk.LabelFrame(frame_form, text=" 🎯 Buscar Objetivo (Goal Seek) ",
+        lf_gs = tk.LabelFrame(frame_form, text="Buscar Objetivo (Solver) ",
                               bg=COLOR_BG, font=FONT_NORMAL, fg=COLOR_TEXTO)
         lf_gs.pack(fill="x", padx=5, pady=5)
         tk.Label(lf_gs,
@@ -2837,7 +3086,7 @@ class AppNutricion(tk.Tk):
         self._prod_gs_combo_variable = ttk.Combobox(fila_gs2, state="readonly",
                                                      width=26, font=FONT_NORMAL)
         self._prod_gs_combo_variable.pack(side="left", padx=4)
-        self._boton(fila_gs2, "🎯 Calcular", self._prod_calcular_objetivo,
+        self._boton(fila_gs2, "Calcular", self._prod_calcular_objetivo,
                     color_bg=COLOR_ACENTO, color_fg="white", ancho=13).pack(side="left", padx=(12, 4))
         self._prod_gs_btn_aplicar = self._boton(
             fila_gs2, "✓ Aplicar", self._prod_aplicar_objetivo,
@@ -3073,6 +3322,29 @@ class AppNutricion(tk.Tk):
             self.mostrar_formulario_producto(modo, prod_id)
             self._prod_restaurar_formulario(snap)
         return _volver
+
+    def _prod_nuevo_ingrediente_rapido(self, modo, prod_id):
+        """
+        "+ Nuevo ingrediente" desde la receta: respalda el borrador actual
+        (toda la fotografía del formulario, con el editor todavía vivo),
+        abre Crear Ingrediente, y vuelve a esta misma receta tal como
+        estaba — tanto si se guarda el ingrediente como si se cancela. Si
+        se guardó, además lo deja preseleccionado en el selector y el foco
+        listo en % para seguir sin soltar el teclado.
+        """
+        snap = self._prod_snapshot_formulario()
+
+        def _volver(ing_id_nuevo=None):
+            self.mostrar_formulario_producto(modo, prod_id)
+            self._prod_restaurar_formulario(snap)
+            if ing_id_nuevo is not None:
+                etiqueta = next((e for e, (tipo, cid, _) in self._prod_opciones.items()
+                                 if tipo == "ingrediente" and cid == ing_id_nuevo), None)
+                if etiqueta:
+                    self._prod_combo_comp.set(etiqueta)
+            self._prod_e_pct.focus_set()
+
+        self.mostrar_formulario("crear_nuevo", volver_a=_volver, on_guardado=_volver)
 
     def _prod_actualizar_matriz(self):
         """Recalcula la matriz con la receta y la humedad final actuales del formulario."""
@@ -3635,9 +3907,26 @@ class AppNutricion(tk.Tk):
         else:
             self._prod_receta.append(
                 {"tipo": tipo, "id": comp_id, "nombre": nombre, "pct": pct})
-            self._prod_combo_comp.set("")
         self._prod_refrescar_tree_receta()
+        # Limpia y devuelve el foco al selector para cargar el siguiente
+        # componente sin soltar el teclado.
+        self._prod_combo_comp.set("")
         self._prod_e_pct.delete(0, tk.END)
+        self._prod_combo_comp.focus_set()
+
+    def _prod_agregar_comp_evento(self, event):
+        """Enter / Enter numérico en el campo %: agrega igual que el botón
+        ➕, sin dejar que el Return se propague al resto del formulario
+        (p.ej. disparar el Guardar general)."""
+        self._prod_agregar_comp()
+        return "break"
+
+    def _prod_comp_seleccionado(self, event):
+        """Al elegir un componente en el selector buscable, salta directo
+        al campo % (seleccionando lo que tuviera) para seguir sin mouse."""
+        self._prod_e_pct.focus_set()
+        self._prod_e_pct.select_range(0, tk.END)
+        self._prod_e_pct.icursor(tk.END)
 
     def _prod_quitar_comp(self):
         sel = self._prod_tree_receta.selection()
@@ -3752,6 +4041,7 @@ class AppNutricion(tk.Tk):
         ventana.title("Guardar cambios en sub-productos")
         ventana.config(bg=COLOR_BG)
         ventana.transient(self)
+        ventana.wait_visibility()
         ventana.grab_set()
 
         tk.Label(ventana,
@@ -3847,26 +4137,51 @@ class AppNutricion(tk.Tk):
         else:
             self._tipo_alimento_anterior = self._tipo_alimento_var.get()
 
-    def _prod_leer_formulario(self) -> dict:
+    def _prod_leer_formulario(self, validar: bool = True) -> dict:
         """
-        Lee y valida los campos generales del formulario (no la receta, que
-        cada llamador trata distinto). Lanza ValueError con el mensaje a
-        mostrarle al usuario si algo no es válido.
+        Lee los campos generales del formulario (no la receta, que cada
+        llamador trata distinto). Con `validar=True` (guardado definitivo)
+        lanza ValueError con el mensaje a mostrarle al usuario si algo no es
+        válido. Con `validar=False` (borrador) nunca lanza: nombre/humedad/
+        porción/gramaje caen a un valor por defecto en vez de bloquear el
+        guardado, y no exige receta ni que sume 100%.
         """
         nombre = self._prod_entries["nombre"].get().strip()
         desc = self._prod_entries["descripcion"].get().strip()
         h_str = self._prod_entries["humedad_final"].get().strip().replace(",", ".")
 
-        if not nombre:
-            raise ValueError("El nombre del Producto no puede estar vacío.")
-        if not self._prod_receta:
-            raise ValueError("Agrega al menos un ingrediente o producto a la receta.")
+        if validar:
+            if not nombre:
+                raise ValueError("El nombre del Producto no puede estar vacío.")
+            if not self._prod_receta:
+                raise ValueError("Agrega al menos un ingrediente o producto a la receta.")
+        elif not nombre:
+            from datetime import datetime
+            nombre = f"(Borrador sin nombre) {datetime.now():%Y-%m-%d %H:%M:%S}"
 
-        humedad_f = float(h_str) / 100.0 if h_str else 0.0
-        total_pct = sum(f["pct"] for f in self._prod_receta)
-        if abs(total_pct - 100.0) > 0.01:
-            raise ValueError(
-                f"Los porcentajes deben sumar 100%.\nTotal actual: {total_pct:.4f}%")
+        try:
+            humedad_f = float(h_str) / 100.0 if h_str else 0.0
+        except ValueError:
+            if validar:
+                raise ValueError("Humedad final inválida.")
+            humedad_f = 0.0
+
+        if validar:
+            total_pct = sum(f["pct"] for f in self._prod_receta)
+            if abs(total_pct - 100.0) > 0.01:
+                raise ValueError(
+                    f"Los porcentajes deben sumar 100%.\nTotal actual: {total_pct:.4f}%")
+
+        def _num(key, default):
+            txt = self._prod_entries[key].get().strip().replace(",", ".")
+            if not txt:
+                return default
+            try:
+                return float(txt)
+            except ValueError:
+                if validar:
+                    raise
+                return default
 
         return {
             "nombre": nombre,
@@ -3876,15 +4191,95 @@ class AppNutricion(tk.Tk):
             "es_vendible": self._vendible_var.get(),
             "tipo_alimento": self._tipo_alimento_var.get(),
             "categoria_id": self.mapa_categorias.get(self._prod_categoria_var.get()),
-            "porcion_g": float(
-                self._prod_entries["porcion_g"].get().strip().replace(",", ".") or "25"),
-            "gramaje_g": float(
-                self._prod_entries["gramaje_g"].get().strip().replace(",", ".") or "200"),
+            "porcion_g": _num("porcion_g", 25.0),
+            "gramaje_g": _num("gramaje_g", 200.0),
             "vida_util_dias_override": self._texto_a_dias(
                 self._prod_entries["vida_util_dias_override"].get(), self._unidad_vida_util),
         }
 
+    def _prod_guardar_borrador(self, modo, prod_id):
+        """
+        "Guardar borrador": persiste la receta tal como está, sin exigir
+        nombre, receta ni que sume 100% — a diferencia de "Guardar
+        Producto", que sí lo exige. No toca recetas de sub-productos
+        anidados (eso sigue siendo cosa del guardado definitivo).
+        """
+        campos = self._prod_leer_formulario(validar=False)
+        snap = self._prod_snapshot_formulario()
+        try:
+            with Session(engine) as s:
+                if modo == "crear" and prod_id is None:
+                    p = Producto(nombre=campos["nombre"], descripcion=campos["descripcion"],
+                                humedad_final=campos["humedad_final"], critico=campos["critico"],
+                                es_vendible=campos["es_vendible"], porcion_g=campos["porcion_g"],
+                                gramaje_g=campos["gramaje_g"],
+                                vida_util_dias_override=campos["vida_util_dias_override"],
+                                tipo_alimento=campos["tipo_alimento"],
+                                categoria_id=campos["categoria_id"], es_borrador=True)
+                    s.add(p)
+                    s.flush()
+                    p.familia_id = p.id
+                else:
+                    p = s.get(Producto, prod_id)
+                    if p is None:
+                        messagebox.showerror("Error", "Producto no encontrado.")
+                        return
+                    p.nombre = campos["nombre"]
+                    p.descripcion = campos["descripcion"]
+                    p.humedad_final = campos["humedad_final"]
+                    p.critico = campos["critico"]
+                    p.es_vendible = campos["es_vendible"]
+                    p.porcion_g = campos["porcion_g"]
+                    p.gramaje_g = campos["gramaje_g"]
+                    p.vida_util_dias_override = campos["vida_util_dias_override"]
+                    p.tipo_alimento = campos["tipo_alimento"]
+                    p.categoria_id = campos["categoria_id"]
+                    p.es_borrador = True
+                    p.receta_ingredientes = []
+                    p.receta_productos = []
+                    p.costos_operativos = []
+                    s.flush()
+
+                for fila in self._prod_receta:
+                    if fila["tipo"] == "ingrediente":
+                        s.add(RecetaIngrediente(producto_id=p.id, ingrediente_id=fila["id"],
+                                               proporcion=fila["pct"] / 100.0))
+                    else:
+                        s.add(RecetaProducto(padre_id=p.id, hijo_id=fila["id"],
+                                             proporcion=fila["pct"] / 100.0))
+                for i, fila in enumerate(self._prod_costos, 1):
+                    valor_db = (fila["valor"] / 100.0 if fila["tipo"] == "porcentual"
+                               else fila["valor"])
+                    s.add(CostoOperativo(producto_id=p.id, nombre=fila["nombre"],
+                                        tipo=fila["tipo"], valor=valor_db, orden=i))
+                s.commit()
+                nuevo_id = p.id
+        except IntegrityError:
+            messagebox.showerror("Duplicado", "Ya existe un Producto con ese nombre.")
+            return
+        except Exception as exc:
+            messagebox.showerror("Error inesperado", str(exc))
+            return
+
+        messagebox.showinfo("Borrador guardado", "Borrador guardado correctamente.")
+        self.mostrar_formulario_producto("editar", nuevo_id)
+        self._prod_restaurar_formulario(snap)
+
     def _guardar_producto(self, modo, prod_id):
+        # Si venía de Borradores, el destino (Vendible/Uso Interno) se exige
+        # explícitamente ACÁ — no se deja caer en silencio en lo que tuviera
+        # marcado el checkbox del formulario (que nace en True por defecto).
+        vendible_forzado = None
+        if modo == "editar" and prod_id is not None:
+            with Session(engine) as s:
+                p_check = s.get(Producto, prod_id)
+                era_borrador = bool(p_check and p_check.es_borrador)
+                nombre_actual = p_check.nombre if p_check else ""
+            if era_borrador:
+                vendible_forzado = self._preguntar_destino_definitivo(nombre_actual)
+                if vendible_forzado is None:
+                    return   # canceló: no se guarda nada
+
         decisiones = self._prod_elegir_modo_guardado_anidadas(prod_id)
         if decisiones is None:
             return   # el usuario canceló el diálogo de sub-productos editados
@@ -3895,6 +4290,8 @@ class AppNutricion(tk.Tk):
             nombre, desc = campos["nombre"], campos["descripcion"]
             humedad_f = campos["humedad_final"]
             critico, vendible = campos["critico"], campos["es_vendible"]
+            if vendible_forzado is not None:
+                vendible = vendible_forzado
             porcion_g, gramaje_g = campos["porcion_g"], campos["gramaje_g"]
             vida_util_ov = campos["vida_util_dias_override"]
             tipo_alimento = campos["tipo_alimento"]
@@ -3942,6 +4339,9 @@ class AppNutricion(tk.Tk):
                     p.vida_util_dias_override = vida_util_ov
                     p.tipo_alimento = tipo_alimento
                     p.categoria_id = categoria_id
+                    # Guardado definitivo: si venía de "Guardar borrador",
+                    # deja de serlo — ya cumplió nombre + receta + 100%.
+                    p.es_borrador = False
                     p.receta_ingredientes = []
                     p.receta_productos = []
                     p.costos_operativos = []

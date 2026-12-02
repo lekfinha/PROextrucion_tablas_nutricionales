@@ -38,7 +38,13 @@ class Base(DeclarativeBase):
 #   productos.tipo — era "subproducto"|"producto_final"; la distinción ya no
 #   existe (todos son Producto) y la columna es NOT NULL, así que dejarla
 #   rompería cualquier INSERT nuevo.
-COLUMNAS_OBSOLETAS: list[tuple[str, str]] = [("productos", "tipo")]
+COLUMNAS_OBSOLETAS: list[tuple[str, str]] = [
+    ("productos", "tipo"),
+    # ruta_pdf_ficha: reemplazada por la tabla ingrediente_documentos (1:N) —
+    # ver migrar_fichas_a_documentos(), que DEBE correr antes y copia el
+    # valor existente de cada ingrediente antes de que esto la elimine.
+    ("ingredientes", "ruta_pdf_ficha"),
+]
 
 # Columnas que cambiaron de nombre sin cambiar de contenido: se renombran en
 # vez de agregar+perder, para no vaciar lo que el usuario ya clasificó.
@@ -195,6 +201,39 @@ def migrar_vida_util_a_dias() -> list[str]:
     return cambios
 
 
+def migrar_fichas_a_documentos() -> int:
+    """
+    Antes, cada Ingrediente tenía una sola ficha técnica (ruta_pdf_ficha).
+    Ahora puede tener varios documentos (ingrediente_documentos) — este paso
+    traslada esa ficha única, si existía, a la nueva tabla, para que ningún
+    ingrediente ya cargado se quede sin su archivo.
+
+    DEBE correr ANTES de migrar_columnas_faltantes(): ese paso genérico es
+    el que más adelante elimina la columna vieja (ver COLUMNAS_OBSOLETAS),
+    y si corriera primero el valor se perdería sin poder copiarlo.
+
+    Idempotente: no hace nada si la columna vieja ya no existe (base ya
+    migrada, o completamente nueva) — por eso basta con que
+    migrar_columnas_faltantes() la borre después para que esto no se repita.
+    """
+    with engine.begin() as con:
+        existentes_ing = {fila[1] for fila in
+                          con.exec_driver_sql('PRAGMA table_info("ingredientes")')}
+        if "ruta_pdf_ficha" not in existentes_ing:
+            return 0
+        filas = con.exec_driver_sql(
+            'SELECT id, ruta_pdf_ficha FROM "ingredientes" '
+            "WHERE ruta_pdf_ficha IS NOT NULL AND TRIM(ruta_pdf_ficha) != ''").fetchall()
+        for ing_id, ruta in filas:
+            nombre_archivo = ruta.replace("\\", "/").rsplit("/", 1)[-1]
+            con.exec_driver_sql(
+                'INSERT INTO "ingrediente_documentos" '
+                '(ingrediente_id, nombre_archivo, ruta_archivo, etiqueta_tipo) '
+                "VALUES (?, ?, ?, ?)",
+                (ing_id, nombre_archivo, ruta, "Ficha Técnica"))
+    return len(filas)
+
+
 def asegurar_configuracion_global() -> bool:
     """
     Crea el registro único (id=1) de ConfiguracionGlobal si todavía no
@@ -208,6 +247,31 @@ def asegurar_configuracion_global() -> bool:
         s.add(ConfiguracionGlobal(id=1))
         s.commit()
     return True
+
+
+def asegurar_fabricante_generico() -> int:
+    """
+    Insumos sin marca propia (bicarbonato de amonio, sal, agua...) no
+    deberían obligar a escribir un fabricante inventado — "Genérico" es el
+    valor por defecto para esos casos. Normaliza a "Genérico" los registros
+    con `fabricante` NULL o vacío/solo espacios. Idempotente — solo toca
+    los que de verdad lo tienen vacío. Retorna cuántos se actualizaron.
+    """
+    n = 0
+    with engine.begin() as con:
+        existentes = {fila[1] for fila in
+                     con.exec_driver_sql('PRAGMA table_info("ingredientes")')}
+        if "fabricante" not in existentes:
+            return 0
+        filas = con.exec_driver_sql(
+            'SELECT id FROM "ingredientes" WHERE fabricante IS NULL '
+            "OR TRIM(fabricante) = ''").fetchall()
+        for (iid,) in filas:
+            con.exec_driver_sql(
+                'UPDATE "ingredientes" SET fabricante = ? WHERE id = ?',
+                ("Genérico", iid))
+            n += 1
+    return n
 
 
 def asegurar_gluten_desde_cereales() -> int:

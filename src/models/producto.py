@@ -282,6 +282,11 @@ class Producto(Base):
     version_numero: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     version_nota: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
 
+    # Borrador: receta guardada incompleta a propósito (suma != 100%, campos
+    # pendientes) para no perder el progreso. Se excluye de los cálculos/
+    # validaciones de catálogo normales hasta que se guarde como definitivo.
+    es_borrador: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+
     # ── Relaciones ORM ────────────────────────────────────────────────────────
     receta_ingredientes: Mapped[list[RecetaIngrediente]] = relationship(
         back_populates="producto",

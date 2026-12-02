@@ -11,6 +11,26 @@ if TYPE_CHECKING:
     from src.models.categoria import Categoria
 
 
+class IngredienteDocumento(Base):
+    """
+    Un archivo adjunto de un Ingrediente — ficha técnica, info nutricional,
+    análisis de laboratorio... Relación 1:N porque muchos proveedores
+    reparten la información en varios PDFs en vez de uno solo.
+    """
+    __tablename__ = "ingrediente_documentos"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    ingrediente_id: Mapped[int] = mapped_column(
+        ForeignKey("ingredientes.id", ondelete="CASCADE"), nullable=False)
+    nombre_archivo: Mapped[str] = mapped_column(String)
+    ruta_archivo: Mapped[str] = mapped_column(String)
+    # Libre, no un enum: "Ficha Técnica" / "Info. Nutricional" / "Análisis Lab"
+    # son solo las sugerencias del selector, no una lista cerrada.
+    etiqueta_tipo: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
+
+    ingrediente: Mapped["Ingrediente"] = relationship(back_populates="documentos")
+
+
 class Ingrediente(Base):
     """
     Materia prima pura (nodo hoja del BOM).
@@ -26,9 +46,15 @@ class Ingrediente(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     nombre: Mapped[str] = mapped_column(String)
-    fabricante: Mapped[str] = mapped_column(String)
+    fabricante: Mapped[str] = mapped_column(String, default="Genérico")
     critico: Mapped[bool] = mapped_column(Boolean, default=False)
     costo_kg: Mapped[float] = mapped_column(Float, default=0.0)
+    # g/ml — para ingredientes cuya ficha reporta la tabla nutricional por
+    # 100 ml (aceites, jarabes, concentrados...) en vez de por 100 g. Se usa
+    # solo como ayuda de conversión en el formulario de ingreso; lo que se
+    # guarda en las columnas de nutrientes de abajo SIEMPRE es por 100 g.
+    densidad: Mapped[float | None] = mapped_column(
+        Float, nullable=True, default=1.0, server_default="1.0")
 
     # Taxonomía compartida con Producto — ver src.models.categoria.Categoria.
     # Sin índice/enforcement especial: eliminar la categoría solo debe dejar
@@ -44,8 +70,6 @@ class Ingrediente(Base):
     # una nueva versión. Solo se registra cuándo ingresó la ficha al sistema.
     fecha_ingreso_ficha: Mapped[date | None] = mapped_column(
         Date, nullable=True, default=date.today)
-    ruta_pdf_ficha: Mapped[str | None] = mapped_column(
-        String, nullable=True, default=None)
     # Vida útil de la materia prima, en días (hoja del árbol de vida útil).
     # Unidad base siempre en días — la UI convierte según
     # ConfiguracionGlobal.unidad_vida_util (ver src.ui.app).
@@ -115,6 +139,13 @@ class Ingrediente(Base):
         back_populates="ingrediente",
         cascade="all, delete-orphan",
         lazy="selectin",
+    )
+
+    # ── Documentos adjuntos (fichas técnicas, info nutricional, análisis) ────
+    documentos: Mapped[list[IngredienteDocumento]] = relationship(
+        back_populates="ingrediente",
+        cascade="all, delete-orphan",
+        order_by=IngredienteDocumento.id,
     )
 
     @property

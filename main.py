@@ -1,11 +1,12 @@
 from src.database import (engine, Base, migrar_columnas_faltantes,
                           sincronizar_catalogo_micronutrientes,
                           asegurar_familia_version, migrar_vida_util_a_dias,
-                          asegurar_configuracion_global, asegurar_gluten_desde_cereales)
+                          asegurar_configuracion_global, asegurar_gluten_desde_cereales,
+                          asegurar_fabricante_generico, migrar_fichas_a_documentos)
 
 # Importar TODOS los modelos para que Base.metadata los registre
 # y create_all() cree sus tablas en data/nutricion.db
-from src.models.ingrediente import Ingrediente                    # noqa: F401
+from src.models.ingrediente import Ingrediente, IngredienteDocumento  # noqa: F401
 from src.models.producto import (                                 # noqa: F401
     Producto,
     RecetaIngrediente,
@@ -30,6 +31,11 @@ def inicializar_sistema():
     migradas_dias = migrar_vida_util_a_dias()
     if migradas_dias:
         print("Vida útil migrada a días:", ", ".join(migradas_dias))
+    # Traslada la ficha única (ruta_pdf_ficha) a ingrediente_documentos,
+    # también ANTES del paso genérico de columnas (que es el que la borra).
+    n_fichas = migrar_fichas_a_documentos()
+    if n_fichas:
+        print(f"Fichas técnicas migradas a documentos: {n_fichas}")
     # ...y agrega las columnas nuevas a las tablas que ya existían
     nuevas = migrar_columnas_faltantes()
     if nuevas:
@@ -44,6 +50,9 @@ def inicializar_sistema():
     n_gluten = asegurar_gluten_desde_cereales()
     if n_gluten:
         print(f"Ingredientes con cereal marcado sin su alérgeno Gluten corregidos: {n_gluten}")
+    n_fabricante = asegurar_fabricante_generico()
+    if n_fabricante:
+        print(f"Ingredientes sin fabricante normalizados a 'Genérico': {n_fabricante}")
 
     # Iniciar la interfaz gráfica
     app = AppNutricion()
