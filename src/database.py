@@ -273,18 +273,32 @@ def asegurar_normativa_cl_rsa() -> bool:
     Crea la normativa "CL_RSA" (Chile — RSA/Ley 20.606) si no existe —
     requiere que la tabla ya exista (create_all corrido antes). Nace
     es_activa=True (normativa global por defecto — hoy es la única) y
-    es_sistema=True (perfil base, protegido de borrado accidental en la
-    futura UI de gestión). Idempotente: si ya existe no la toca, para no
-    pisar una configuracion_json que alguien haya editado a mano. Retorna
-    True si tuvo que crearla.
+    es_sistema=True (perfil base, protegido de borrado/edición directa en
+    la UI de gestión).
+
+    Si ya existe y sigue siendo es_sistema=True, sincroniza su
+    configuracion_json con el PERFIL_CL_RSA vigente cuando difieren — así
+    una corrección al perfil oficial (ej. un ajuste normativo en una
+    nueva versión de la app) llega sola a las bases ya en uso. Un clon del
+    usuario (es_sistema=False) nunca se toca aquí, aunque alguien le haya
+    cambiado el código a mano — se verifica es_sistema, no solo el código.
+
+    Retorna True si tuvo que crearla o corregir su configuracion_json.
     """
     import json
     from src.models.normativa import Normativa
     from src.normativas import PERFIL_CL_RSA
 
     with Session(engine) as s:
-        if s.query(Normativa).filter_by(codigo="CL_RSA").first() is not None:
-            return False
+        existente = s.query(Normativa).filter_by(codigo="CL_RSA").first()
+        if existente is not None:
+            if not existente.es_sistema:
+                return False
+            if json.loads(existente.configuracion_json) == PERFIL_CL_RSA:
+                return False
+            existente.configuracion_json = json.dumps(PERFIL_CL_RSA, ensure_ascii=False)
+            s.commit()
+            return True
         s.add(Normativa(
             codigo="CL_RSA",
             nombre=PERFIL_CL_RSA["metadata"]["nombre"],

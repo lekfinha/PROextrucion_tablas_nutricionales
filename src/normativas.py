@@ -302,11 +302,13 @@ def _construir_perfil_cl_rsa() -> dict:
             # Ver normativas.nutrientes_ocultos_tabla_json(): el desglose de
             # grasas/colesterol solo se oculta cuando grasa_total/porción no
             # supera este umbral — por eso Chile no pierde nada hoy: casi
-            # todo producto real supera 3g de grasa por porción.
+            # todo producto real supera 3g de grasa por porción. Incluye
+            # ácidos grasos trans junto al resto del desglose (RSA Art 115).
             "reglas_condicionales": [
                 {"si_campo": "grasa_total_g", "base": "porcion", "mayor_que": 3.0,
                  "entonces_mostrar": ["grasa_saturada_g", "grasa_monoinsaturada_g",
-                                      "grasa_poliinsaturada_g", "colesterol_mg"]},
+                                      "grasa_poliinsaturada_g", "acidos_grasos_trans_g",
+                                      "colesterol_mg"]},
             ],
             # Atwater — tampoco se usa hoy (energia_kcal se carga directo por
             # ingrediente, no se recalcula desde macros); reservado.
@@ -324,12 +326,14 @@ def _construir_perfil_cl_rsa() -> dict:
                  "requiere_critico": True},
                 {"campo": "azucares_totales_g", "umbral": 10, "nombre": "Alto en Azúcares",
                  "requiere_critico": True},
+                # Art. 120 bis: igual que azúcares/grasas saturadas, el sello
+                # de sodio solo aplica si hay sodio/sal AÑADIDA — no el sodio
+                # intrínseco de la materia prima (ver Producto.critico).
                 {"campo": "sodio_mg", "umbral": 400, "nombre": "Alto en Sodio",
-                 "requiere_critico": False},
+                 "requiere_critico": True},
             ],
-            # Valores reales de la norma para líquidos — ver nota de alcance
-            # en calcular_sellos_json(): el motor no los usa todavía porque
-            # Producto no distingue sólido/líquido.
+            # Valores reales de la norma para líquidos — ver Producto.densidad
+            # y calcular_sellos_json(es_liquido=...).
             "umbrales_liquidos": [
                 {"campo": "energia_kcal", "umbral": 70, "nombre": "Alto en Calorías",
                  "requiere_critico": True},
@@ -338,7 +342,7 @@ def _construir_perfil_cl_rsa() -> dict:
                 {"campo": "azucares_totales_g", "umbral": 5, "nombre": "Alto en Azúcares",
                  "requiere_critico": True},
                 {"campo": "sodio_mg", "umbral": 100, "nombre": "Alto en Sodio",
-                 "requiere_critico": False},
+                 "requiere_critico": True},
             ],
             "leyendas_frontales_extra": [],
         },

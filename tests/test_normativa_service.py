@@ -153,6 +153,49 @@ def test_actualizar_configuracion():
     print("OK — actualizar_configuracion: bloqueo en es_sistema, edición real en un clon")
 
 
+def test_asegurar_normativa_cl_rsa_sincroniza_perfil_desactualizado():
+    """
+    database.asegurar_normativa_cl_rsa() — no es parte de normativa_service
+    pero vive al lado conceptualmente (persistencia de Normativa): si la
+    fila CL_RSA (es_sistema=True) quedó con un configuracion_json viejo
+    (ej. de una versión anterior de la app, antes de un ajuste normativo),
+    la sincroniza con el PERFIL_CL_RSA vigente. Nunca toca un clon del
+    usuario (es_sistema=False), aunque tenga el mismo perfil viejo.
+    """
+    import src.database as dbmod
+
+    engine = create_engine("sqlite://", poolclass=StaticPool,
+                           connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    perfil_viejo = json.loads(json.dumps(PERFIL_CL_RSA))   # copia profunda
+    perfil_viejo["sellos_advertencia"]["umbrales_solidos"][-1]["requiere_critico"] = False
+    with Session(engine) as s:
+        s.add(Normativa(codigo="CL_RSA", nombre="vieja", pais="Chile",
+                        configuracion_json=json.dumps(perfil_viejo),
+                        es_activa=True, es_sistema=True))
+        s.add(Normativa(codigo="CLON_USUARIO", nombre="clon", pais="Chile",
+                        configuracion_json=json.dumps(perfil_viejo),
+                        es_activa=False, es_sistema=False))
+        s.commit()
+
+    engine_original = dbmod.engine
+    dbmod.engine = engine
+    try:
+        actualizo_primera = dbmod.asegurar_normativa_cl_rsa()
+        actualizo_segunda = dbmod.asegurar_normativa_cl_rsa()   # idempotente
+    finally:
+        dbmod.engine = engine_original
+
+    assert actualizo_primera is True
+    assert actualizo_segunda is False
+    with Session(engine) as s:
+        cl = s.query(Normativa).filter_by(codigo="CL_RSA").one()
+        assert json.loads(cl.configuracion_json) == PERFIL_CL_RSA
+        clon = s.query(Normativa).filter_by(codigo="CLON_USUARIO").one()
+        assert json.loads(clon.configuracion_json) == perfil_viejo   # el clon no se tocó
+    print("OK — asegurar_normativa_cl_rsa sincroniza CL_RSA desactualizado, nunca toca clones")
+
+
 if __name__ == "__main__":
     test_clonar_normativa()
     test_clonar_codigo_duplicado_falla()
@@ -161,3 +204,4 @@ if __name__ == "__main__":
     test_eliminar_normativa_no_sistema()
     test_validar_configuracion_json()
     test_actualizar_configuracion()
+    test_asegurar_normativa_cl_rsa_sincroniza_perfil_desactualizado()

@@ -56,7 +56,7 @@ def inicializar_sistema():
         print("Tipos de cambio inicializados (placeholder, editar tasa real):",
               ", ".join(creadas_tc))
     if asegurar_normativa_cl_rsa():
-        print("Normativa CL_RSA (Chile) creada y activada.")
+        print("Normativa CL_RSA (Chile) creada o actualizada al perfil vigente.")
     n_gluten = asegurar_gluten_desde_cereales()
     if n_gluten:
         print(f"Ingredientes con cereal marcado sin su alérgeno Gluten corregidos: {n_gluten}")

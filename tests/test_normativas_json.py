@@ -167,10 +167,12 @@ def test_normativa_personalizada_umbral_sello_mas_estricto():
         if u["campo"] == "sodio_mg":
             u["umbral"] = 50   # mucho más estricto que los 400 de CL_RSA
 
+    # sodio_mg ahora exige critico=True (Art. 120 bis: sodio AÑADIDO, igual
+    # que azúcares/grasas saturadas) — sin eso ningún umbral importa.
     d = {"sodio_mg": 100}
     e = {}
-    resultado_custom = calcular_sellos_json(perfil, d, e, critico=False)
-    resultado_cl = calcular_sellos_json(PERFIL_CL_RSA, d, e, critico=False)
+    resultado_custom = calcular_sellos_json(perfil, d, e, critico=True)
+    resultado_cl = calcular_sellos_json(PERFIL_CL_RSA, d, e, critico=True)
     sello_custom = next(r for r in resultado_custom if r["nombre"] == "Alto en Sodio")
     sello_cl = next(r for r in resultado_cl if r["nombre"] == "Alto en Sodio")
     assert sello_custom["resultado"] == "Con Sello"
@@ -257,10 +259,11 @@ def test_obtener_perfil_cl_rsa_no_muta_el_original():
 def test_sellos_producto_liquido_usa_umbrales_liquidos():
     """Mismo valor de sodio (150mg/100g): no alcanza el umbral sólido (400)
     pero sí el líquido (100) — es_liquido=True debe usar umbrales_liquidos."""
+    # sodio_mg exige critico=True (Art. 120 bis: sodio añadido).
     d = {"sodio_mg": 150.0}
     e = {}
-    solido = calcular_sellos_json(PERFIL_CL_RSA, d, e, critico=False, es_liquido=False)
-    liquido = calcular_sellos_json(PERFIL_CL_RSA, d, e, critico=False, es_liquido=True)
+    solido = calcular_sellos_json(PERFIL_CL_RSA, d, e, critico=True, es_liquido=False)
+    liquido = calcular_sellos_json(PERFIL_CL_RSA, d, e, critico=True, es_liquido=True)
     sello_solido = next(r for r in solido if r["nombre"] == "Alto en Sodio")
     sello_liquido = next(r for r in liquido if r["nombre"] == "Alto en Sodio")
     assert sello_solido["resultado"] == "Sin Sello"
@@ -274,7 +277,7 @@ def test_sellos_liquido_cae_a_solidos_si_vacio():
     perfil = obtener_perfil_cl_rsa()
     perfil["sellos_advertencia"]["umbrales_liquidos"] = []
     d = {"sodio_mg": 450.0}
-    resultado = calcular_sellos_json(perfil, d, {}, critico=False, es_liquido=True)
+    resultado = calcular_sellos_json(perfil, d, {}, critico=True, es_liquido=True)
     sello = next(r for r in resultado if r["nombre"] == "Alto en Sodio")
     assert sello["resultado"] == "Con Sello"   # evaluado con el umbral sólido (400), no 0 sellos
     print("OK — umbrales_liquidos vacío cae a umbrales_solidos en vez de no evaluar nada")
@@ -304,12 +307,14 @@ def test_sello_adicional_grasas_trans_dinamico():
 
 
 def test_reglas_condicionales_ocultan_desglose_de_grasas():
-    """grasa_total/porción <= 3.0 oculta grasa_saturada/mono/poli/colesterol
-    (si no están en nutrientes_siempre_visibles); por encima, no oculta nada."""
+    """grasa_total/porción <= 3.0 oculta grasa_saturada/mono/poli/trans/
+    colesterol (RSA Art 115, si no están en nutrientes_siempre_visibles);
+    por encima, no oculta nada."""
     oculta = nutrientes_ocultos_tabla_json(
         PERFIL_CL_RSA, {"grasa_total_g": 0.4}, {"grasa_total_g": 0.1})
     assert oculta == {"grasa_saturada_g", "grasa_monoinsaturada_g",
-                      "grasa_poliinsaturada_g", "colesterol_mg"}
+                      "grasa_poliinsaturada_g", "acidos_grasos_trans_g",
+                      "colesterol_mg"}
     sin_ocultar = nutrientes_ocultos_tabla_json(
         PERFIL_CL_RSA, {"grasa_total_g": 4.0}, {"grasa_total_g": 5.0})
     assert sin_ocultar == set()
