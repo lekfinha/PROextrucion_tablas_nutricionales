@@ -12,6 +12,9 @@ Configuración global de la planta — un único registro (id=1).
   la fábrica — cumplir con los insumos no basta para declarar estas
   propiedades en el etiquetado si la planta no está certificada (ver
   src.normativas.validar_certificaciones_planta).
+- mostrar_ayudas: si los textos explicativos largos de los formularios se
+  muestran en línea (True) o se colapsan a un ícono (?) con tooltip (False)
+  — ver src.ui.ayuda.AyudaContextual.
 """
 
 from __future__ import annotations
@@ -38,6 +41,8 @@ class ConfiguracionGlobal(Base):
         Boolean, default=False, server_default="0")
     planta_certificada_sin_gluten: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="0")
+    mostrar_ayudas: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="1")
 
     def __repr__(self) -> str:
         return (f"<ConfiguracionGlobal unidad_vida_util={self.unidad_vida_util!r} "

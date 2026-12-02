@@ -32,6 +32,7 @@ from src.utils.redondeo import redondear_minsal
 from src.utils.matriz_nutricional import (construir_arbol_matriz, rebalancear_grupo,
                                           buscar_objetivo, cargar_datos, _receta_directa)
 from src.ui.matriz_widget import MatrizNutricional
+from src.ui.ayuda import AyudaContextual
 
 # ── Paleta y fuentes ───────────────────────────────────────────────────────────
 COLOR_BG     = "#F5F5F5"
@@ -106,6 +107,8 @@ class AppNutricion(tk.Tk):
         self._critico_var = tk.BooleanVar(value=False)
         self.mapa_categorias: dict[str, int | None] = {}
         self._categoria_var = tk.StringVar(value=SIN_CATEGORIA)
+        # AyudaContextual vivas en pantalla — ver _actualizar_ayudas_global().
+        self._ayudas_activas: list = []
 
         self.container = tk.Frame(self, bg=COLOR_BG)
         self.container.pack(fill="both", expand=True)
@@ -695,7 +698,17 @@ class AppNutricion(tk.Tk):
                     "texto_trazas_planta": cfg.texto_trazas_planta,
                     "planta_certificada_kosher": cfg.planta_certificada_kosher,
                     "planta_certificada_halal": cfg.planta_certificada_halal,
-                    "planta_certificada_sin_gluten": cfg.planta_certificada_sin_gluten}
+                    "planta_certificada_sin_gluten": cfg.planta_certificada_sin_gluten,
+                    "mostrar_ayudas": cfg.mostrar_ayudas}
+
+    def _actualizar_ayudas_global(self):
+        """Tras guardar Configuración Global: aplica el nuevo
+        mostrar_ayudas de inmediato a toda AyudaContextual viva en
+        pantalla (de paso descarta las que ya no existen), sin reiniciar."""
+        vivas = [a for a in self._ayudas_activas if a.winfo_exists()]
+        self._ayudas_activas = vivas
+        for a in vivas:
+            a.actualizar()
 
     def _etiqueta_vida_util(self, unidad: str, manual: bool = False) -> str:
         """"Vida útil (días)" / "Vida útil manual (semanas, opcional)" etc."""
@@ -929,14 +942,25 @@ class AppNutricion(tk.Tk):
         tk.Label(ventana, text="Configuración Global de Planta", font=FONT_TITULO,
                  bg=COLOR_BG).pack(anchor="w", padx=15, pady=(14, 6))
 
+        lf_ayudas = tk.LabelFrame(ventana, text=" Ayudas en Pantalla ", bg=COLOR_BG,
+                                 font=FONT_NORMAL, fg=COLOR_TEXTO)
+        lf_ayudas.pack(fill="x", padx=15, pady=5)
+        var_mostrar_ayudas = tk.BooleanVar(value=cfg["mostrar_ayudas"])
+        tk.Checkbutton(lf_ayudas,
+                       text="  Mostrar textos de ayuda desplegados en los formularios",
+                       variable=var_mostrar_ayudas,
+                       font=FONT_NORMAL, bg=COLOR_BG, fg=COLOR_TEXTO,
+                       selectcolor="#FFFFFF", activebackground=COLOR_BG,
+                       anchor="w").pack(anchor="w", padx=4, pady=6)
+
         lf_unidad = tk.LabelFrame(ventana, text=" Unidad de Vida Útil ", bg=COLOR_BG,
                                   font=FONT_NORMAL, fg=COLOR_TEXTO)
         lf_unidad.pack(fill="x", padx=15, pady=5)
-        tk.Label(lf_unidad,
-                 text="La base de datos siempre guarda la vida útil en días; esto solo "
-                      "cambia cómo se muestra y se ingresa en formularios y fichas.",
-                 font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575", wraplength=500,
-                 justify="left").pack(anchor="w", padx=8, pady=(6, 2))
+        AyudaContextual(
+            lf_unidad, self,
+            "La base de datos siempre guarda la vida útil en días; esto solo "
+            "cambia cómo se muestra y se ingresa en formularios y fichas.",
+            wraplength=500).pack(anchor="w", padx=8, pady=(6, 2))
         unidad_var = tk.StringVar(value=cfg["unidad_vida_util"])
         fila_unidad = tk.Frame(lf_unidad, bg=COLOR_BG)
         fila_unidad.pack(fill="x", padx=8, pady=(0, 8))
@@ -949,11 +973,11 @@ class AppNutricion(tk.Tk):
         lf_cert = tk.LabelFrame(ventana, text=" Certificaciones Vigentes de la Planta ",
                                bg=COLOR_BG, font=FONT_NORMAL, fg=COLOR_TEXTO)
         lf_cert.pack(fill="x", padx=15, pady=5)
-        tk.Label(lf_cert,
-                 text="Cumplir con los insumos no basta para declarar estas propiedades "
-                      "en el etiquetado sin la certificación de planta correspondiente.",
-                 font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575", wraplength=500,
-                 justify="left").pack(anchor="w", padx=8, pady=(6, 2))
+        AyudaContextual(
+            lf_cert, self,
+            "Cumplir con los insumos no basta para declarar estas propiedades "
+            "en el etiquetado sin la certificación de planta correspondiente.",
+            wraplength=500).pack(anchor="w", padx=8, pady=(6, 2))
         var_kosher = tk.BooleanVar(value=cfg["planta_certificada_kosher"])
         var_halal = tk.BooleanVar(value=cfg["planta_certificada_halal"])
         var_sin_gluten = tk.BooleanVar(value=cfg["planta_certificada_sin_gluten"])
@@ -969,11 +993,10 @@ class AppNutricion(tk.Tk):
         lf_trazas = tk.LabelFrame(ventana, text=" Trazas de Contaminación Cruzada (Planta) ",
                                   bg=COLOR_BG, font=FONT_NORMAL, fg=COLOR_TEXTO)
         lf_trazas.pack(fill="both", expand=True, padx=15, pady=5)
-        tk.Label(lf_trazas,
-                 text="Leyenda única que se agrega a la etiqueta de TODOS los productos — "
-                      "ya no se declara por ingrediente ni por producto individual.",
-                 font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575", wraplength=500,
-                 justify="left").pack(anchor="w", padx=8, pady=(6, 2))
+        AyudaContextual(
+            lf_trazas, self,
+            "Leyenda única que se agrega a la etiqueta de TODOS los productos.",
+            wraplength=500).pack(anchor="w", padx=8, pady=(6, 2))
 
         txt_trazas = tk.Text(lf_trazas, font=FONT_NORMAL, height=4, wrap="word",
                              relief="solid", bd=1)
@@ -1015,7 +1038,9 @@ class AppNutricion(tk.Tk):
                 cfg_db.planta_certificada_kosher = var_kosher.get()
                 cfg_db.planta_certificada_halal = var_halal.get()
                 cfg_db.planta_certificada_sin_gluten = var_sin_gluten.get()
+                cfg_db.mostrar_ayudas = var_mostrar_ayudas.get()
                 s.commit()
+            self._actualizar_ayudas_global()
             messagebox.showinfo("✅ Guardado", "Configuración global actualizada.")
             ventana.destroy()
 
@@ -2478,31 +2503,32 @@ class AppNutricion(tk.Tk):
         """
         tk.Label(frame_form, text="A. Alérgenos Oficiales (Res. Ex. 427/2010, Art. 107 h)",
                  font=FONT_BOLD, bg=COLOR_BG).pack(anchor="w", padx=4)
-        tk.Label(frame_form,
-                 text="Marcar solo lo que la ficha técnica declara como presente.",
-                 font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575").pack(anchor="w", padx=4, pady=(0, 2))
+        AyudaContextual(
+            frame_form, self, "Marcar solo lo que la ficha técnica declara como presente."
+            ).pack(anchor="w", padx=4, pady=(0, 2))
         self._grid_alergenos(frame_form)
 
         tk.Label(frame_form, text="B. Colorantes de Rotulación Destacada (Art. 136)",
                  font=FONT_BOLD, bg=COLOR_BG).pack(anchor="w", padx=4, pady=(4, 0))
-        tk.Label(frame_form, text="Exigen negrilla en la lista de ingredientes.",
-                 font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575").pack(anchor="w", padx=4, pady=(0, 2))
+        AyudaContextual(
+            frame_form, self, "Exigen negrilla en la lista de ingredientes."
+            ).pack(anchor="w", padx=4, pady=(0, 2))
         self._grid_declarables(frame_form, TIPO_COLORANTE, color="#C62828")
 
         tk.Label(frame_form, text="C. Edulcorantes No Nutritivos (Art. 146)",
                  font=FONT_BOLD, bg=COLOR_BG).pack(anchor="w", padx=4, pady=(4, 0))
-        tk.Label(frame_form,
-                 text=("Exigen MAYÚSCULAS y negrilla. El aspartamo y su sal con "
-                       "acesulfamo agregan la leyenda de fenilcetonúricos."),
-                 font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575",
-                 justify="left").pack(anchor="w", padx=4, pady=(0, 2))
+        AyudaContextual(
+            frame_form, self,
+            "Exigen MAYÚSCULAS y negrilla. El aspartamo y su sal con "
+            "acesulfamo agregan la leyenda de fenilcetonúricos."
+            ).pack(anchor="w", padx=4, pady=(0, 2))
         self._grid_declarables(frame_form, TIPO_EDULCORANTE, color="#AD1457")
 
         tk.Label(frame_form, text="D. Polialcoholes / Polioles (Art. 151)",
                  font=FONT_BOLD, bg=COLOR_BG).pack(anchor="w", padx=4, pady=(4, 0))
-        tk.Label(frame_form,
-                 text="Cualquiera de estos agrega la advertencia de efecto laxante.",
-                 font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575").pack(anchor="w", padx=4, pady=(0, 2))
+        AyudaContextual(
+            frame_form, self, "Cualquiera de estos agrega la advertencia de efecto laxante."
+            ).pack(anchor="w", padx=4, pady=(0, 2))
         self._grid_declarables(frame_form, TIPO_POLIALCOHOL, color="#EF6C00")
 
         tk.Label(frame_form, text="E. Otros Compuestos con Advertencia",
@@ -2515,9 +2541,10 @@ class AppNutricion(tk.Tk):
 
         tk.Label(frame_form, text="Requerimientos alimentarios",
                  font=FONT_BOLD, bg=COLOR_BG).pack(anchor="w", padx=4, pady=(10, 0))
-        tk.Label(frame_form,
-                 text="El producto final los hereda solo si TODAS sus materias primas los cumplen.",
-                 font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575").pack(anchor="w", padx=4)
+        AyudaContextual(
+            frame_form, self,
+            "El producto final los hereda solo si TODAS sus materias primas los cumplen."
+            ).pack(anchor="w", padx=4)
 
         grid_req = tk.Frame(frame_form, bg=COLOR_BG)
         grid_req.pack(fill="x", padx=4, pady=(2, 0))
@@ -2539,12 +2566,12 @@ class AppNutricion(tk.Tk):
         """
         tk.Label(frame_form, text="Micronutrientes (por 100 g)",
                  font=FONT_BOLD, bg=COLOR_BG).pack(anchor="w", padx=4)
-        tk.Label(frame_form,
-                 text=("Se declaran en la tabla nutricional solo si aportan ≥5% "
-                       "de la DDR por porción (RSA Art 118).\n"
-                       "Deja en blanco los que la ficha técnica no informe."),
-                 font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575",
-                 justify="left").pack(anchor="w", padx=4, pady=(0, 4))
+        AyudaContextual(
+            frame_form, self,
+            "Se declaran en la tabla nutricional solo si aportan ≥5% "
+            "de la DDR por porción (RSA Art 118).\n"
+            "Deja en blanco los que la ficha técnica no informe."
+            ).pack(anchor="w", padx=4, pady=(0, 4))
 
         with Session(engine) as s:
             catalogo = [
@@ -3138,12 +3165,12 @@ class AppNutricion(tk.Tk):
         lf_gs = tk.LabelFrame(frame_form, text="Buscar Objetivo (Solver) ",
                               bg=COLOR_BG, font=FONT_NORMAL, fg=COLOR_TEXTO)
         lf_gs.pack(fill="x", padx=5, pady=5)
-        tk.Label(lf_gs,
-                 text=("Calcula el % exacto que necesita UN componente visible de la "
-                       "matriz para que un nutriente alcance un valor dado, rebalanceando "
-                       "el resto de su mismo grupo (usa el 🔒 de la matriz para excluir otros)."),
-                 font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575", wraplength=680,
-                 justify="left").pack(anchor="w", padx=8, pady=(6, 4))
+        AyudaContextual(
+            lf_gs, self,
+            "Calcula el % exacto que necesita UN componente visible de la "
+            "matriz para que un nutriente alcance un valor dado, rebalanceando "
+            "el resto de su mismo grupo (usa el 🔒 de la matriz para excluir otros).",
+            wraplength=680).pack(anchor="w", padx=8, pady=(6, 4))
 
         fila_gs1 = tk.Frame(lf_gs, bg=COLOR_BG)
         fila_gs1.pack(fill="x", padx=8, pady=2)
