@@ -1469,6 +1469,50 @@ class AppNutricion(tk.Tk):
                             fg=colores_nivel.get(r["nivel"], COLOR_TEXTO), wraplength=680,
                             justify="left").pack(anchor="w", pady=(2, 0))
 
+    def _tabla_nutricional_a_texto(self, nombre_producto, tabla_100g, tabla_porcion,
+                                   porcion_g, merma_pct, factor, costo_kg, critico,
+                                   humedad_final_pct, micronutrientes, ficha) -> str:
+        """
+        Texto plano para copiar al portapapeles: la tabla nutricional en
+        TSV (tabulado — pega directo como columnas en Excel) seguida del
+        resumen de ingredientes y alérgenos en texto corrido.
+        """
+        lineas = [
+            nombre_producto,
+            f"Humedad: {humedad_final_pct:.2f}%\tConcentración: {merma_pct:.4f}%\t"
+            f"Factor: ×{factor:.5f}",
+            f"Crítico: {'Sí' if critico else 'No'}\tCosto final: ${costo_kg:,.2f} /kg",
+            "",
+            f"Nutriente\tPor 100 g\tPor {porcion_g:.0f} g",
+        ]
+        for key in NUTRIENTES:
+            label = ETIQUETAS_NUTRIENTES.get(key, key)
+            v100 = tabla_100g.get(key, 0.0)
+            vpor = tabla_porcion.get(key, 0.0)
+            lineas.append(f"{label}\t{redondear_minsal(v100)}\t{redondear_minsal(vpor)}")
+        if micronutrientes:
+            lineas.append("")
+            lineas.append("Micronutrientes\tPor 100 g\tPor porción (% DDR)")
+            for mn in micronutrientes:
+                lineas.append(
+                    f"{mn['nombre']} ({mn['unidad']})\t{redondear_minsal(mn['cantidad_100g'])}\t"
+                    f"{redondear_minsal(mn['cantidad_porcion'])} ({mn['pct_ddr']:.1f}%)")
+
+        if ficha is not None:
+            lineas.append("")
+            lineas.append(f"Ingredientes: {ficha.texto_ingredientes()}")
+            for texto in (ficha.texto_contiene(), ficha.texto_colorantes(), ficha.texto_trazas()):
+                if texto:
+                    lineas.append(texto)
+
+        return "\n".join(lineas)
+
+    def _copiar_tabla_portapapeles(self, top, *datos_tabla):
+        texto = self._tabla_nutricional_a_texto(*datos_tabla)
+        top.clipboard_clear()
+        top.clipboard_append(texto)
+        messagebox.showinfo("Copiado", "Tabla copiada al portapapeles.")
+
     def _mostrar_toplevel_nutricional(self, titulo_ventana, nombre_producto,
                                       tabla_100g, tabla_porcion,
                                       porcion_g, merma_pct, factor, costo_kg,
@@ -1487,7 +1531,15 @@ class AppNutricion(tk.Tk):
 
         # Cabecera fija (no vive dentro del frame con scroll): el ← Volver
         # y el título quedan siempre visibles aunque se baje en la tabla.
-        self._cabecera(nombre_producto, top.destroy, parent=top)
+        self._cabecera(
+            nombre_producto, top.destroy,
+            [("📋 Copiar tabla",
+              lambda: self._copiar_tabla_portapapeles(
+                  top, nombre_producto, tabla_100g, tabla_porcion, porcion_g,
+                  merma_pct, factor, costo_kg, critico, humedad_final_pct,
+                  micronutrientes, ficha),
+              {"ancho": 16})],
+            parent=top)
 
         # Todo el resto del contenido va dentro del frame con scroll: con la
         # lista de ingredientes y el desglose de requerimientos ya no cabe
