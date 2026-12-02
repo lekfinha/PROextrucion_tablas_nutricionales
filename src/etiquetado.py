@@ -172,6 +172,46 @@ def _nombra_al_alergeno(nombre_ingrediente: str, nombre_alergeno: str) -> bool:
                      _normalizar(nombre_ingrediente)) is not None
 
 
+_TIPO_STR_A_CONST = {"alergeno": TIPO_ALERGENO, "colorante": TIPO_COLORANTE,
+                     "edulcorante": TIPO_EDULCORANTE, "polialcohol": TIPO_POLIALCOHOL}
+
+
+def _evaluar_leyendas_json(cfg_ingredientes: dict, responsables: dict[str, dict],
+                           flags_ingrediente: dict[str, dict]) -> list[tuple[str, dict]]:
+    """
+    [(texto_leyenda, {nombre_responsable: None}), ...] para las leyendas de
+    cfg_ingredientes["leyendas_obligatorias"] (ver
+    src.normativas.PERFIL_CL_RSA["ingredientes_y_aditivos"]) que SÍ se
+    disparan, dados:
+
+    `responsables`: código del catálogo DECLARABLES → {ingrediente: None}
+    (lo que ya construye consolidar_etiquetado() mientras recorre el árbol).
+    `flags_ingrediente`: nombre de un flag booleano de Ingrediente (hoy solo
+    existe "cafeina_taurina") → {ingrediente: None} con quienes lo tienen en
+    True — también ya construido por consolidar_etiquetado().
+
+    Usado solo por consolidar_etiquetado(perfil=...) — con perfil=None
+    (default) se sigue usando el bloque de leyendas hardcodeado de siempre.
+    """
+    salidas: list[tuple[str, dict]] = []
+    for regla in cfg_ingredientes.get("leyendas_obligatorias", []):
+        trigger = regla.get("trigger")
+        resp: dict[str, None] = {}
+        if trigger == "codigos":
+            for c in regla.get("codigos", []):
+                resp.update(responsables.get(c, {}))
+        elif trigger == "tipo_presente":
+            tipo_const = _TIPO_STR_A_CONST.get(regla.get("tipo"))
+            for c, (_, t) in DECLARABLES.items():
+                if t == tipo_const:
+                    resp.update(responsables.get(c, {}))
+        elif trigger == "flag_ingrediente":
+            resp.update(flags_ingrediente.get(regla.get("flag"), {}))
+        if resp:
+            salidas.append((regla["texto"], resp))
+    return salidas
+
+
 @dataclass(frozen=True)
 class Alerta:
     """
@@ -199,7 +239,7 @@ class LineaIngrediente:
     # dentro de la propia lista de ingredientes, además del desglose sanitario.
     declarables: list[str] = field(default_factory=list)
 
-    def formateada(self) -> str:
+    def formateada(self, perfil: dict | None = None) -> str:
         """
         El nombre tal como va en la lista impresa (Art. 107, 136 y 146):
         - alérgeno que el nombre no menciona → entre paréntesis al lado
@@ -212,7 +252,18 @@ class LineaIngrediente:
         "Aspartamo" + aspartamo  → "**ASPARTAMO**"
         "Harina de Trigo" + gluten+trigo → "Harina de Trigo (Gluten)" (Trigo
           no se repite: el propio nombre ya lo dice)
+
+        `perfil`: si se da, ingredientes_y_aditivos.destacar_negrita decide
+        qué categorías van en negrilla/mayúsculas (ver
+        src.normativas.PERFIL_CL_RSA) — con perfil=None (default) es
+        exactamente el comportamiento de siempre: edulcorantes y colorantes
+        destacados, alérgenos nunca.
         """
+        cfg_negrita = {"edulcorantes_no_nutritivos": True, "colorantes_criticos": True,
+                       "alergenos": False}
+        if perfil is not None:
+            cfg_negrita.update(
+                perfil.get("ingredientes_y_aditivos", {}).get("destacar_negrita", {}))
         texto = self.nombre
         # Gluten y sus cereales de origen se anotan como UNA sola etiqueta
         # ("Gluten" o "Gluten (Avena)"), nunca como entradas sueltas
@@ -235,9 +286,12 @@ class LineaIngrediente:
             texto += f" ({', '.join(faltantes)})"
 
         tipos = {DECLARABLES[c][1] for c in self.declarables if c in DECLARABLES}
-        if TIPO_EDULCORANTE in tipos:
+        es_edulcorante_destacado = TIPO_EDULCORANTE in tipos and cfg_negrita["edulcorantes_no_nutritivos"]
+        es_colorante_destacado = TIPO_COLORANTE in tipos and cfg_negrita["colorantes_criticos"]
+        es_alergeno_destacado = bool(tipos & {TIPO_ALERGENO}) and cfg_negrita["alergenos"]
+        if es_edulcorante_destacado:
             texto = texto.upper()
-        if tipos & {TIPO_COLORANTE, TIPO_EDULCORANTE}:
+        if es_edulcorante_destacado or es_colorante_destacado or es_alergeno_destacado:
             texto = f"**{texto}**"
         return texto
 
@@ -262,6 +316,11 @@ class FichaEtiquetado:
     # un producto no es vegano, que es la pregunta que siempre sigue.
     requerimientos: dict[str, list[str]]
     n_hojas: int = 0
+    # Perfil de normativa (ver src.normativas.PERFIL_CL_RSA) con el que se
+    # consolidó esta ficha — None (default) es la normativa chilena
+    # hardcodeada de siempre. Solo afecta cómo se RENDERIZA el texto
+    # (negritas, prefijos); qué se declaró ya quedó fijo en `alertas`.
+    perfil: dict | None = None
 
     def cumple(self, campo: str) -> bool:
         """Un producto sin hojas no cumple nada: no hay nada que verificar."""
@@ -299,7 +358,7 @@ class FichaEtiquetado:
              Caseína (Leche). Un consumo excesivo puede producir efecto
              laxante. Puede contener trazas de soya."
         """
-        base = ", ".join(l.formateada() for l in self.ingredientes)
+        base = ", ".join(l.formateada(self.perfil) for l in self.ingredientes)
         cierre = [f if f.endswith((".", "!", "?")) else f + "."
                  for f in (*self.leyendas_obligatorias, *self.trazas_advertencias)]
         if not cierre:
@@ -308,8 +367,12 @@ class FichaEtiquetado:
 
     def texto_contiene(self) -> str:
         """Viñeta «Contiene: …» (va en negrilla y cuerpo mayor)."""
+        cfg = (self.perfil or {}).get("alergenos", {})
+        if not cfg.get("mostrar_bloque_contiene", True):
+            return ""
+        prefijo = cfg.get("prefijo_contiene", "Contiene:")
         nombres = [d.nombre for d in self.alergenos]
-        return f"Contiene: {', '.join(nombres)}." if nombres else ""
+        return f"{prefijo} {', '.join(nombres)}." if nombres else ""
 
     def texto_colorantes(self) -> str:
         """Los colorantes destacados se declaran en su propia frase."""
@@ -326,6 +389,7 @@ class FichaEtiquetado:
 
 def consolidar_etiquetado(
     producto: "Producto", texto_trazas_planta: str | None = None,
+    perfil: dict | None = None,
 ) -> FichaEtiquetado:
     """
     Aplana el árbol BOM de `producto` y consolida su información de etiquetado.
@@ -340,6 +404,15 @@ def consolidar_etiquetado(
     líneas compartidas de la planta completa. Si se pasa (no vacía), se
     agrega como una fila más de TIPO_TRAZA, igual que cualquier otra — así
     texto_ingredientes()/texto_trazas() ya la incluyen sin cambios.
+
+    `perfil`: perfil de normativa (ver src.normativas.PERFIL_CL_RSA) — con
+    perfil=None (default) las leyendas obligatorias y el renderizado de
+    texto siguen siendo exactamente los de siempre (Fenilalanina/Laxante/
+    Cafeína hardcodeados, negritas de edulcorante/colorante, "Contiene:").
+    Con un perfil, ingredientes_y_aditivos.leyendas_obligatorias decide qué
+    leyendas se disparan (ver etiquetado._evaluar_leyendas_json), y la
+    ficha resultante queda con `perfil` adjunto para que texto_ingredientes()/
+    texto_contiene() lo usen al renderizar.
 
     Lanza ValueError si la receta tiene un ciclo (un producto que se contiene
     a sí mismo, directa o indirectamente).
@@ -447,21 +520,27 @@ def consolidar_etiquetado(
 
     # Leyendas obligatorias: una sola fila por leyenda, aunque varios
     # ingredientes distintos la disparen (Art. 146 y 151).
-    fenil = {}
-    for c in CODIGOS_FENILALANINA:
-        fenil.update(responsables.get(c, {}))
-    if fenil:
-        alertas.append(Alerta(LEYENDA_FENILALANINA, TIPO_ADVERTENCIA, por_peso(fenil)))
+    if perfil is not None:
+        cfg_ing = perfil.get("ingredientes_y_aditivos", {})
+        for texto_leyenda, resp in _evaluar_leyendas_json(
+                cfg_ing, responsables, {"cafeina_taurina": cafeina}):
+            alertas.append(Alerta(texto_leyenda, TIPO_ADVERTENCIA, por_peso(resp)))
+    else:
+        fenil = {}
+        for c in CODIGOS_FENILALANINA:
+            fenil.update(responsables.get(c, {}))
+        if fenil:
+            alertas.append(Alerta(LEYENDA_FENILALANINA, TIPO_ADVERTENCIA, por_peso(fenil)))
 
-    poli = {}
-    for c, (_, tipo) in DECLARABLES.items():
-        if tipo == TIPO_POLIALCOHOL:
-            poli.update(responsables.get(c, {}))
-    if poli:
-        alertas.append(Alerta(LEYENDA_LAXANTE, TIPO_ADVERTENCIA, por_peso(poli)))
+        poli = {}
+        for c, (_, tipo) in DECLARABLES.items():
+            if tipo == TIPO_POLIALCOHOL:
+                poli.update(responsables.get(c, {}))
+        if poli:
+            alertas.append(Alerta(LEYENDA_LAXANTE, TIPO_ADVERTENCIA, por_peso(poli)))
 
-    if cafeina:
-        alertas.append(Alerta(LEYENDA_CAFEINA, TIPO_ADVERTENCIA, por_peso(cafeina)))
+        if cafeina:
+            alertas.append(Alerta(LEYENDA_CAFEINA, TIPO_ADVERTENCIA, por_peso(cafeina)))
 
     # Trazas al final: son advertencias de proceso, no declaraciones del
     # producto en sí.
@@ -475,4 +554,5 @@ def consolidar_etiquetado(
         alertas=alertas,
         requerimientos=requerimientos,
         n_hojas=hojas,
+        perfil=perfil,
     )

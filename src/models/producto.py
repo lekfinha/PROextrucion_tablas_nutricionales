@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from src.models.ingrediente import Ingrediente
     from src.models.micronutriente import ProductoMicronutriente
     from src.models.categoria import Categoria
+    from src.models.normativa import Normativa
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -365,6 +366,13 @@ class Producto(Base):
     categoria_id: Mapped[int | None] = mapped_column(
         ForeignKey("categorias.id"), nullable=True, default=None)
     categoria: Mapped["Categoria | None"] = relationship()
+
+    # Normativa específica para este producto — ver src.models.normativa.
+    # None (el caso de todo producto existente) significa "usa la normativa
+    # global activa" (Normativa.es_activa == True), no "sin normativa".
+    normativa_id: Mapped[int | None] = mapped_column(
+        ForeignKey("normativas.id", ondelete="SET NULL"), nullable=True, default=None)
+    normativa: Mapped["Normativa | None"] = relationship()
 
     # Trazabilidad
     fecha_creacion: Mapped[datetime] = mapped_column(
