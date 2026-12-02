@@ -13,13 +13,14 @@ cada uno para el detalle de qué pantallas/flujos cubre:
   componente"), diálogos modales reutilizables, categorías y Configuración
   Global.
 - TablaNutricionalMixin: la ventana de Tabla Nutricional, sellos, el
-  bloque de etiquetado, copiar al portapapeles, desglose de vida útil,
-  placeholder de Normativas.
+  bloque de etiquetado, copiar al portapapeles, desglose de vida útil.
 - ExploradorMixin: el árbol principal (pantalla de inicio).
 - IngredienteMixin: Vista de Detalle y formulario Crear/Editar/Clonar de
   Ingrediente.
 - ProductoMixin: Vista de Detalle y Editor completo de Producto (matriz,
   Solver, Deshacer/Rehacer, versiones, costos, borradores).
+- NormativaMixin: gestión de Normativas (lista, clonar, activar, eliminar,
+  editor dual Visual/JSON del perfil de etiquetado por país).
 """
 
 import tkinter as tk
@@ -29,11 +30,12 @@ from src.ui.tabla_nutricional_mixin import TablaNutricionalMixin
 from src.ui.explorador_mixin import ExploradorMixin
 from src.ui.ingrediente_mixin import IngredienteMixin
 from src.ui.producto_mixin import ProductoMixin
+from src.ui.normativa_mixin import NormativaMixin
 from src.ui.estilos import COLOR_BG, SIN_CATEGORIA
 
 
 class AppNutricion(tk.Tk, ComunesMixin, TablaNutricionalMixin, ExploradorMixin,
-                   IngredienteMixin, ProductoMixin):
+                   IngredienteMixin, ProductoMixin, NormativaMixin):
     """Aplicación principal — Gestor Nutricional Pro Extrusion."""
 
     def __init__(self):

@@ -18,12 +18,14 @@ from src.database import engine
 from src.models.ingrediente import Ingrediente
 from src.models.producto import Producto
 from src.models.categoria import Categoria
+from src.models.normativa import Normativa
 from src.models.configuracion import ConfiguracionGlobal, UNIDADES_VIDA_UTIL
 from src.etiquetado import DECLARABLES, TIPO_ALERGENO
 from src.ui.ayuda import AyudaContextual
 from src.ui.estilos import (COLOR_BG, COLOR_ACENTO, COLOR_PELIGRO, COLOR_EXITO,
                             COLOR_TEXTO, FONT_TITULO, FONT_NORMAL, FONT_PEQUEÑA,
-                            FONT_BOLD, SIN_CATEGORIA, UNIDAD_ETIQUETA, UNIDAD_DIVISOR)
+                            FONT_BOLD, SIN_CATEGORIA, USAR_NORMATIVA_ACTIVA,
+                            UNIDAD_ETIQUETA, UNIDAD_DIVISOR)
 
 
 class ComunesMixin:
@@ -645,6 +647,16 @@ class ComunesMixin:
             cats = s.query(Categoria).order_by(Categoria.nombre).all()
         mapa: dict[str, int | None] = {SIN_CATEGORIA: None}
         mapa.update({c.nombre: c.id for c in cats})
+        return mapa
+
+    def _mapa_normativas(self) -> dict[str, int | None]:
+        """{etiqueta: id} para el selector de Normativa/País de Producto —
+        siempre empieza con el centinela USAR_NORMATIVA_ACTIVA -> None
+        (Producto.normativa_id = None, no "sin normativa")."""
+        with Session(engine) as s:
+            normativas = s.query(Normativa).order_by(Normativa.pais, Normativa.nombre).all()
+        mapa: dict[str, int | None] = {USAR_NORMATIVA_ACTIVA: None}
+        mapa.update({self._etiqueta_normativa(n): n.id for n in normativas})
         return mapa
 
     def _refrescar_combo_categoria(self, combo, var, mapa: dict):

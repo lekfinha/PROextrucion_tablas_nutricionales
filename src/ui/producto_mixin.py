@@ -27,7 +27,7 @@ from src.ui.ayuda import AyudaContextual
 from src.ui.placeholder import EntryConPlaceholder
 from src.ui.estilos import (COLOR_BG, COLOR_ACENTO, COLOR_PELIGRO, COLOR_EXITO,
                             COLOR_TEXTO, COLOR_WARN, FONT_NORMAL, FONT_PEQUEÑA, FONT_BOLD,
-                            SIN_CATEGORIA, UNIDAD_ETIQUETA)
+                            SIN_CATEGORIA, USAR_NORMATIVA_ACTIVA, UNIDAD_ETIQUETA)
 
 
 class ProductoMixin:
@@ -395,6 +395,8 @@ class ProductoMixin:
         self._tipo_alimento_anterior = "adulto"
         self.mapa_categorias: dict[str, int | None] = {}
         self._prod_categoria_var = tk.StringVar(value=SIN_CATEGORIA)
+        self.mapa_normativas: dict[str, int | None] = {}
+        self._prod_normativa_var = tk.StringVar(value=USAR_NORMATIVA_ACTIVA)
         self._unidad_vida_util = self._config_global()["unidad_vida_util"]
         # Para que "Permutar componente" sepa si la raíz ya existe en la
         # base (editar) o todavía no (crear, sin id — no puede haber ciclo
@@ -527,6 +529,18 @@ class ProductoMixin:
         self._boton(row_cat, "+", lambda: self._refrescar_combo_categoria(
                     self._prod_combo_categoria, self._prod_categoria_var, self.mapa_categorias),
                    ancho=3).pack(side="left")
+
+        # Normativa/país de etiquetado — None (el centinela USAR_NORMATIVA_ACTIVA)
+        # significa "usa la normativa global activa", no "sin normativa".
+        row_norm = tk.Frame(lf1, bg=COLOR_BG)
+        row_norm.pack(fill="x", padx=8, pady=3)
+        tk.Label(row_norm, text="Normativa / País:", font=FONT_NORMAL, bg=COLOR_BG,
+                 width=28, anchor="w").pack(side="left")
+        self.mapa_normativas = self._mapa_normativas()
+        self._prod_combo_normativa = ttk.Combobox(
+            row_norm, textvariable=self._prod_normativa_var, values=list(self.mapa_normativas),
+            state="readonly", font=FONT_NORMAL, width=28)
+        self._prod_combo_normativa.pack(side="left", padx=(0, 4))
 
         # ── Sección 2: Receta unificada (Ingredientes y/o Productos) ──
         self._prod_opciones = self._opciones_componentes(
@@ -839,6 +853,7 @@ class ProductoMixin:
             "vendible": self._vendible_var.get(),
             "tipo_alimento": self._tipo_alimento_var.get(),
             "categoria": self._prod_categoria_var.get(),
+            "normativa": self._prod_normativa_var.get(),
             "receta": [dict(f) for f in self._prod_receta],
             "costos": [dict(c) for c in self._prod_costos],
             "recetas_anidadas": {k: [dict(f) for f in v]
@@ -861,6 +876,7 @@ class ProductoMixin:
         self._tipo_alimento_var.set(snap["tipo_alimento"])
         self._tipo_alimento_anterior = snap["tipo_alimento"]
         self._prod_categoria_var.set(snap["categoria"])
+        self._prod_normativa_var.set(snap["normativa"])
         self._prod_receta = snap["receta"]
         self._prod_costos = snap["costos"]
         self._prod_recetas_anidadas = snap["recetas_anidadas"]
@@ -1569,6 +1585,8 @@ class ProductoMixin:
             self._tipo_alimento_var.set(p.tipo_alimento)
             self._tipo_alimento_anterior = p.tipo_alimento
             self._prod_categoria_var.set(p.categoria.nombre if p.categoria else SIN_CATEGORIA)
+            self._prod_normativa_var.set(
+                self._etiqueta_normativa(p.normativa) if p.normativa else USAR_NORMATIVA_ACTIVA)
             for campo in ("porcion_g", "gramaje_g"):
                 self._prod_entries[campo].delete(0, tk.END)
                 self._prod_entries[campo].insert(0, str(getattr(p, campo)))
@@ -1773,6 +1791,7 @@ class ProductoMixin:
             "es_vendible": self._vendible_var.get(),
             "tipo_alimento": self._tipo_alimento_var.get(),
             "categoria_id": self.mapa_categorias.get(self._prod_categoria_var.get()),
+            "normativa_id": self.mapa_normativas.get(self._prod_normativa_var.get()),
             "porcion_g": _num("porcion_g", 25.0),
             "gramaje_g": _num("gramaje_g", 200.0),
             "vida_util_dias_override": self._texto_a_dias(
@@ -1841,11 +1860,13 @@ class ProductoMixin:
             vida_util_ov = campos["vida_util_dias_override"]
             tipo_alimento = campos["tipo_alimento"]
             categoria_id = campos["categoria_id"]
+            normativa_id = campos["normativa_id"]
 
             campos = {"nombre": nombre, "descripcion": desc, "humedad_final": humedad_f,
                      "critico": critico, "es_vendible": vendible, "porcion_g": porcion_g,
                      "gramaje_g": gramaje_g, "vida_util_dias_override": vida_util_ov,
-                     "tipo_alimento": tipo_alimento, "categoria_id": categoria_id}
+                     "tipo_alimento": tipo_alimento, "categoria_id": categoria_id,
+                     "normativa_id": normativa_id}
 
             with Session(engine) as s:
                 # Recetas anidadas elegidas como "clonar": se resuelven ANTES
