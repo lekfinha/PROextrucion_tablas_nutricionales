@@ -2,12 +2,13 @@ from datetime import datetime, date
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (String, Float, Integer, Boolean, DateTime, Date, JSON,
-                        Text, UniqueConstraint)
+                        Text, UniqueConstraint, ForeignKey)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from src.database import Base
 
 if TYPE_CHECKING:
     from src.models.micronutriente import IngredienteMicronutriente
+    from src.models.categoria import Categoria
 
 
 class Ingrediente(Base):
@@ -29,6 +30,13 @@ class Ingrediente(Base):
     critico: Mapped[bool] = mapped_column(Boolean, default=False)
     costo_kg: Mapped[float] = mapped_column(Float, default=0.0)
 
+    # Taxonomía compartida con Producto — ver src.models.categoria.Categoria.
+    # Sin índice/enforcement especial: eliminar la categoría solo debe dejar
+    # esto en NULL ("Sin categoría"), nunca arrastrar el ingrediente.
+    categoria_id: Mapped[int | None] = mapped_column(
+        ForeignKey("categorias.id"), nullable=True, default=None)
+    categoria: Mapped["Categoria | None"] = relationship()
+
     # ── Trazabilidad ──────────────────────────────────────────────────────────
     fecha_creacion: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.now, nullable=False)
@@ -38,8 +46,10 @@ class Ingrediente(Base):
         Date, nullable=True, default=date.today)
     ruta_pdf_ficha: Mapped[str | None] = mapped_column(
         String, nullable=True, default=None)
-    # Vida útil de la materia prima, en semanas (hoja del árbol de caducidad)
-    semanas_caducidad: Mapped[int | None] = mapped_column(
+    # Vida útil de la materia prima, en días (hoja del árbol de vida útil).
+    # Unidad base siempre en días — la UI convierte según
+    # ConfiguracionGlobal.unidad_vida_util (ver src.ui.app).
+    vida_util_dias: Mapped[int | None] = mapped_column(
         Integer, nullable=True, default=None)
 
     # ── Etiquetado: alérgenos, colorantes, edulcorantes, polialcoholes ────────

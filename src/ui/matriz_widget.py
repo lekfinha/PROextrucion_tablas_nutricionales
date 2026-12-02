@@ -46,12 +46,24 @@ def _fmt(valor: float) -> str:
 
 
 class MatrizNutricional(tk.Frame):
-    def __init__(self, parent, on_toggle=None, on_editar_pct=None, on_toggle_bloqueo=None):
+    def __init__(self, parent, on_toggle=None, on_editar_pct=None, on_toggle_bloqueo=None,
+                 on_menu_contextual=None, on_menu_contextual_celda=None):
         """
         `on_toggle(ruta)`: doble clic en un encabezado expandible/expandido.
         `on_editar_pct(ruta, texto)`: se confirmó un nuevo % efectivo (Enter o
           foco perdido) en la celda editable de una hoja.
         `on_toggle_bloqueo(ruta)`: clic en el candado de una hoja.
+        `on_menu_contextual(ruta, event)`: clic derecho sobre el encabezado de
+          una hoja o de un grupo expandido — el dueño decide qué hacer (ver
+          AppNutricion._menu_contextual_componente); este widget no sabe de
+          Ingredientes/Productos, solo expone la ruta tal como la arma
+          construir_arbol_matriz ("tipo:id" en el último tramo).
+        `on_menu_contextual_celda(ruta, clave_nutriente, valor_total, pct_efectivo,
+          nombre, event)`: clic derecho sobre una CELDA de nutriente (fila ×
+          columna) — habilita el Solver / Buscar objetivo con esa fila y esa
+          columna preseleccionadas. No se ofrece en la columna Total ni en
+          una columna bloqueada (no tiene sentido resolver una variable que
+          no se puede mover).
         El dueño del widget decide qué hacer y vuelve a llamar a `actualizar()`
         — este widget no guarda ningún estado de edición/expansión/bloqueo.
         """
@@ -59,6 +71,8 @@ class MatrizNutricional(tk.Frame):
         self._on_toggle = on_toggle
         self._on_editar_pct = on_editar_pct
         self._on_toggle_bloqueo = on_toggle_bloqueo
+        self._on_menu_contextual = on_menu_contextual
+        self._on_menu_contextual_celda = on_menu_contextual_celda
         self._canvas = tk.Canvas(self, bg=BG, highlightthickness=0, height=60)
         self._hbar = ttk.Scrollbar(self, orient="horizontal",
                                    command=self._canvas.xview)
@@ -91,6 +105,19 @@ class MatrizNutricional(tk.Frame):
         if self._on_toggle is not None:
             widget.bind("<Double-1>", lambda e, r=ruta: self._on_toggle(r))
 
+    def _bind_menu_contextual(self, widget, ruta):
+        if self._on_menu_contextual is not None:
+            widget.bind("<Button-3>", lambda e, r=ruta: self._on_menu_contextual(r, e))
+            widget.bind("<Button-2>", lambda e, r=ruta: self._on_menu_contextual(r, e))
+
+    def _bind_menu_contextual_celda(self, widget, ruta, clave_nutriente, valor_total,
+                                    pct_efectivo, nombre):
+        if self._on_menu_contextual_celda is not None:
+            cb = lambda e: self._on_menu_contextual_celda(
+                ruta, clave_nutriente, valor_total, pct_efectivo, nombre, e)
+            widget.bind("<Button-3>", cb)
+            widget.bind("<Button-2>", cb)
+
     def actualizar(self, m: dict):
         """Redibuja la matriz a partir del resultado de construir_arbol_matriz()."""
         if m.get("error"):
@@ -119,6 +146,7 @@ class MatrizNutricional(tk.Frame):
                 lbl.grid(row=nivel, column=g["col_inicio"] + 1, columnspan=colspan,
                          sticky="nsew", padx=(0, 1), pady=(0, 1))
                 self._bind_doble_clic(lbl, g["ruta"])
+                self._bind_menu_contextual(lbl, g["ruta"])
 
         # ── Esquina superior izquierda: etiqueta de la columna de nutrientes ──
         tk.Label(self._inner, text="Nutriente (por 100 g de producto)", font=FONT_BOLD,
@@ -146,6 +174,8 @@ class MatrizNutricional(tk.Frame):
                      sticky="nsew", padx=(0, 1), pady=(0, 1))
             if expandible:
                 self._bind_doble_clic(lbl, h["ruta"])
+            if not con_error:
+                self._bind_menu_contextual(lbl, h["ruta"])
 
             # ── % efectivo editable + candado, siempre en la misma fila ──
             celda_pct = tk.Frame(self._inner, bg=BG_ENCABEZADO)
@@ -185,12 +215,19 @@ class MatrizNutricional(tk.Frame):
                          row=i, column=0, sticky="nsew", padx=(0, 1))
             for j, v in enumerate(fila["celdas"], start=1):
                 top = fila["max_idx"] == j - 1
-                tk.Label(self._inner, text=_fmt(v),
+                h_col = hojas[j - 1]
+                lbl_celda = tk.Label(self._inner, text=_fmt(v),
                          font=FONT_BOLD if top else FONT,
                          bg=BG_MAXIMO if top else bg,
                          fg=FG_MAXIMO if top else (FG_APAGADO if v == 0 else "#212121"),
-                         anchor="e", width=ANCHO_CELDA, padx=6).grid(
-                             row=i, column=j, sticky="nsew", padx=(0, 1))
+                         anchor="e", width=ANCHO_CELDA, padx=6)
+                lbl_celda.grid(row=i, column=j, sticky="nsew", padx=(0, 1))
+                # Solver solo tiene sentido sobre una columna que de verdad se
+                # puede mover — no una hoja en error ni una bloqueada.
+                if not h_col.get("error") and not h_col.get("bloqueado"):
+                    self._bind_menu_contextual_celda(
+                        lbl_celda, h_col["ruta"], fila["clave"], fila["total"],
+                        h_col.get("pct_efectivo"), h_col["nombre"])
             tk.Label(self._inner, text=_fmt(fila["total"]), font=FONT_BOLD,
                      bg=BG_TOTAL, anchor="e", width=ANCHO_CELDA, padx=6).grid(
                          row=i, column=n + 1, sticky="nsew")
@@ -198,8 +235,12 @@ class MatrizNutricional(tk.Frame):
         extra = "  ·  ▶ doble clic en un Producto para ver su receta" if self._on_toggle else ""
         extra_pct = ("  ·  edita el % y Enter rebalancea el resto  ·  🔒 excluye del rebalanceo"
                     if self._on_editar_pct else "")
+        extra_menu = "  ·  clic derecho: Ver ficha" if self._on_menu_contextual else ""
+        if self._on_menu_contextual_celda:
+            extra_menu += "  ·  clic derecho en una celda: también Buscar objetivo"
         self._info.config(text=(
-            f"Σ receta: {m['suma_pct']:.2f}%   ·   ■ componente que más aporta{extra}{extra_pct}\n"
+            f"Σ receta: {m['suma_pct']:.2f}%   ·   ■ componente que más aporta"
+            f"{extra}{extra_pct}{extra_menu}\n"
             "Micronutrientes: aporte de los componentes; no incluye declaraciones "
             "propias del producto."))
         self._ajustar()

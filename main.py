@@ -1,6 +1,7 @@
 from src.database import (engine, Base, migrar_columnas_faltantes,
                           sincronizar_catalogo_micronutrientes,
-                          asegurar_familia_version)
+                          asegurar_familia_version, migrar_vida_util_a_dias,
+                          asegurar_configuracion_global, asegurar_gluten_desde_cereales)
 
 # Importar TODOS los modelos para que Base.metadata los registre
 # y create_all() cree sus tablas en data/nutricion.db
@@ -16,12 +17,19 @@ from src.models.micronutriente import (                           # noqa: F401
     ProductoMicronutriente,
     IngredienteMicronutriente,
 )
+from src.models.categoria import Categoria                        # noqa: F401
+from src.models.configuracion import ConfiguracionGlobal           # noqa: F401
 from src.ui.app import AppNutricion
 
 
 def inicializar_sistema():
     # Crea todas las tablas que no existen aún en data/nutricion.db
     Base.metadata.create_all(engine)
+    # Estandariza vida útil a días ANTES del paso genérico de columnas: ese
+    # paso no sabe convertir valores, solo agregar columnas nuevas en blanco.
+    migradas_dias = migrar_vida_util_a_dias()
+    if migradas_dias:
+        print("Vida útil migrada a días:", ", ".join(migradas_dias))
     # ...y agrega las columnas nuevas a las tablas que ya existían
     nuevas = migrar_columnas_faltantes()
     if nuevas:
@@ -32,6 +40,10 @@ def inicializar_sistema():
     n_familias = asegurar_familia_version()
     if n_familias:
         print(f"Productos sin versionar migrados a v1 de su propia familia: {n_familias}")
+    asegurar_configuracion_global()
+    n_gluten = asegurar_gluten_desde_cereales()
+    if n_gluten:
+        print(f"Ingredientes con cereal marcado sin su alérgeno Gluten corregidos: {n_gluten}")
 
     # Iniciar la interfaz gráfica
     app = AppNutricion()

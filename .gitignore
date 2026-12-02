@@ -1,14 +1,5 @@
-# ── Base de datos local ────────────────────────────────────────────────────────
-data/*.db
-data/*.db.bak-*
-data/*.db-shm
-data/*.db-wal
-
-# Mantener la carpeta data/ pero ignorar su contenido pesado/local
-# (archivos Excel de referencia también se ignoran por ser binarios grandes)
-data/*.xlsx
-data/*.xls
-data/.~lock.*
+# ── Carpeta data/ completa (BD local, fichas técnicas, notas, etc.) ───────────
+data/*
 
 # ── Python ────────────────────────────────────────────────────────────────────
 __pycache__/
@@ -47,5 +38,4 @@ desktop.ini
 .env.*
 
 # ── Ejecutables compilados ────────────────────────────────────────────────────
-data/*.exe
 *.exe

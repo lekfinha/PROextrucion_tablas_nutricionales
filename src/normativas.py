@@ -277,3 +277,61 @@ def validar_alimento_infantil(
                 "infantil: " + ", ".join(colorantes) + ".")})
 
     return resultados
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Certificaciones de planta — Kosher, Halal, Libre de Gluten
+#
+# Cumplir con los insumos no basta para declarar estas propiedades en el
+# etiquetado: hace falta además que la PLANTA tenga la certificación vigente
+# correspondiente (ConfiguracionGlobal.planta_certificada_*). Sin ella, lo
+# que la receta sí cumple queda como advertencia/aviso, no como declaración.
+# ══════════════════════════════════════════════════════════════════════════════
+
+_PALABRAS_GLUTEN = ("gluten", "trigo", "avena", "cebada", "centeno", "espelta")
+
+
+def validar_certificaciones_planta(ficha, cfg: dict) -> list[dict]:
+    """
+    Evalúa Kosher, Halal y Libre de Gluten/Apto para celíacos cruzando lo
+    que la RECETA cumple (`ficha`, de src.etiquetado.consolidar_etiquetado)
+    con las certificaciones VIGENTES de la planta (`cfg`, el dict de
+    AppNutricion._config_global() — trae "planta_certificada_kosher",
+    "planta_certificada_halal", "planta_certificada_sin_gluten" y
+    "texto_trazas_planta").
+
+    Retorna [{"nivel": "ok"|"alerta"|"info", "mensaje": str}, ...] — "ok" es
+    apto para declarar, "alerta" es insumos conformes pero planta sin
+    certificar, "info" es el aviso de Libre de Gluten sin certificación.
+    """
+    resultados: list[dict] = []
+
+    for campo, nombre, clave_cert in (
+            ("kosher", "Kosher", "planta_certificada_kosher"),
+            ("halal", "Halal", "planta_certificada_halal")):
+        if not ficha.cumple(campo):
+            continue  # la tabla de requerimientos ya explica quién incumple
+        if cfg.get(clave_cert):
+            resultados.append({"nivel": "ok", "mensaje": (
+                f"{nombre}: insumos conformes y planta con certificación {nombre} "
+                "vigente — apto para declararse en el etiquetado.")})
+        else:
+            resultados.append({"nivel": "alerta", "mensaje": (
+                f"⚠️ Cumple con insumos {nombre}, pero la planta no cuenta con "
+                f"certificación {nombre} vigente para declararlo en el etiquetado.")})
+
+    formula_sin_gluten = ficha.cumple("apto_celiacos")
+    traza_planta = (cfg.get("texto_trazas_planta") or "").lower()
+    traza_menciona_gluten = any(p in traza_planta for p in _PALABRAS_GLUTEN)
+    if formula_sin_gluten and not traza_menciona_gluten:
+        if cfg.get("planta_certificada_sin_gluten"):
+            resultados.append({"nivel": "ok", "mensaje": (
+                "Libre de Gluten: fórmula sin gluten y planta certificada/validada "
+                "— apto para rotular \"Libre de Gluten\".")})
+        else:
+            resultados.append({"nivel": "info", "mensaje": (
+                "ℹ️ La fórmula es libre de gluten, pero para rotular \"Libre de "
+                "Gluten\" se requiere certificación/análisis de planta "
+                "(< 5 ppm, según RSA).")})
+
+    return resultados

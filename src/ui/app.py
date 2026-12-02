@@ -4,7 +4,10 @@ Interfaz gráfica principal — Gestor Nutricional Pro Extrusion.
 Usa el modelo unificado Producto: no hay distinción entre producto
 intermedio y terminado, cualquiera puede etiquetarse o componer a otro.
 """
+import os
 import re
+import subprocess
+import sys
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
 from sqlalchemy.orm import Session, selectinload
@@ -13,12 +16,16 @@ from src.database import engine
 from src.models.ingrediente import Ingrediente
 from src.models.producto import (Producto, RecetaIngrediente, RecetaProducto,
                                   CostoOperativo, NUTRIENTES, ETIQUETAS_NUTRIENTES,
-                                  TIPOS_ALIMENTO, clonar_version)
+                                  TIPOS_ALIMENTO, clonar_version, arbol_contiene)
 from src.models.micronutriente import (Micronutriente, ProductoMicronutriente,
                                         IngredienteMicronutriente)
-from src.normativas import calcular_sellos, listar_normativas, validar_alimento_infantil
+from src.models.categoria import Categoria
+from src.models.configuracion import ConfiguracionGlobal, UNIDADES_VIDA_UTIL
+from src.normativas import (calcular_sellos, listar_normativas, validar_alimento_infantil,
+                           validar_certificaciones_planta)
 from src.etiquetado import (consolidar_etiquetado, DECLARABLES, SIN_CODES,
                             REQUERIMIENTOS, CODIGOS_FENILALANINA,
+                            CODIGOS_GLUTEN, CODIGO_GLUTEN_PADRE, CODIGOS_GLUTEN_FAMILIA,
                             TIPO_ALERGENO, TIPO_COLORANTE, TIPO_EDULCORANTE,
                             TIPO_POLIALCOHOL, TIPO_ADVERTENCIA, TIPO_TRAZA)
 from src.utils.redondeo import redondear_minsal
@@ -37,6 +44,16 @@ FONT_TITULO  = ("Segoe UI", 15, "bold")
 FONT_NORMAL  = ("Segoe UI", 10)
 FONT_PEQUEÑA = ("Segoe UI", 9)
 FONT_BOLD    = ("Segoe UI", 10, "bold")
+
+# Valor centinela para "sin categoría asignada" en los combos — nunca es el
+# nombre real de una Categoria (ver AppNutricion._mapa_categorias).
+SIN_CATEGORIA = "(Sin categoría)"
+
+# Conversión de vida útil: la base de datos siempre guarda días
+# (Ingrediente.vida_util_dias / Producto.vida_util_dias_override); esto solo
+# convierte lo que se muestra/ingresa según ConfiguracionGlobal.unidad_vida_util.
+UNIDAD_ETIQUETA: dict[str, str] = {"dias": "Días", "semanas": "Semanas", "meses": "Meses"}
+UNIDAD_DIVISOR:  dict[str, int] = {"dias": 1, "semanas": 7, "meses": 30}
 
 
 class AppNutricion(tk.Tk):
@@ -87,6 +104,8 @@ class AppNutricion(tk.Tk):
         self.mapa_ingredientes: dict[str, int] = {}
         self.ingrediente_actual_id: int | None = None
         self._critico_var = tk.BooleanVar(value=False)
+        self.mapa_categorias: dict[str, int | None] = {}
+        self._categoria_var = tk.StringVar(value=SIN_CATEGORIA)
 
         self.container = tk.Frame(self, bg=COLOR_BG)
         self.container.pack(fill="both", expand=True)
@@ -211,6 +230,329 @@ class AppNutricion(tk.Tk):
     BADGE_ING  = "[Ingrediente]"
     BADGE_PROD = "[Producto]"
 
+    def _ver_ficha_componente(self, tipo: str, comp_id: int, volver_a=None):
+        """Abre la Vista de Detalle del componente — Ingrediente o Producto
+        (ya con el id exacto de la versión referenciada)."""
+        if tipo == "ingrediente":
+            self.mostrar_detalle_ingrediente(comp_id, volver_a=volver_a)
+        else:
+            self.mostrar_detalle_producto(comp_id, volver_a=volver_a)
+
+    def _menu_contextual_componente(self, event, tipo: str, comp_id: int, preparar_volver=None,
+                                    permutar_factory=None, ruta=None, solver_cb=None):
+        """
+        Menú flotante de clic derecho sobre un componente (Ingrediente o
+        Producto) en cualquier tabla/matriz de receta: "Ver ficha" y,
+        opcionalmente, "Permutar componente" y "Solver / Buscar objetivo"
+        (esta última solo sobre una celda de nutriente, nunca sobre un
+        encabezado de columna — ver _menu_contextual_desde_celda).
+
+        `preparar_volver()`: se llama AHORA, con la pantalla actual todavía
+        viva (antes de navegar a la ficha) — ahí es donde quien la pasó
+        puede fotografiar lo que haga falta (ej. un formulario de receta en
+        curso, que mostrar_formulario_producto() reiniciaría si se reabriera
+        tal cual) y retornar el callback real que "← Volver" va a ejecutar.
+        Sin esto, "← Volver" cae al explorador por defecto.
+
+        `permutar_factory(tipo, comp_id, ruta) -> callable|None`: igual de
+        inmediato — construye AHORA el callback de "Permutar componente"
+        (sabe a qué lista pertenece `ruta`, None para una fila directa).
+        Si no se pasa, esa opción no aparece.
+
+        `solver_cb`: callback YA resuelto (sin argumentos) de "Solver /
+        Buscar objetivo" — None la oculta.
+        """
+        volver_a = preparar_volver() if preparar_volver is not None else None
+        permutar_cb = (permutar_factory(tipo, comp_id, ruta)
+                       if permutar_factory is not None else None)
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="Ver ficha",
+                         command=lambda: self._ver_ficha_componente(tipo, comp_id, volver_a))
+        if permutar_cb is not None:
+            menu.add_command(label="Permutar componente", command=permutar_cb)
+        if solver_cb is not None:
+            menu.add_command(label="Solver / Buscar objetivo", command=solver_cb)
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def _menu_contextual_desde_ruta(self, ruta, event, preparar_volver=None, permutar_factory=None):
+        """
+        Para MatrizNutricional (on_menu_contextual, encabezados de columna):
+        su `ruta` siempre termina en "tipo:id" (ver construir_arbol_matriz)
+        — de ahí se identifica el componente exacto, encabezado de hoja o
+        de grupo. Nunca incluye "Solver" (solo tiene sentido sobre una
+        celda de nutriente concreta).
+        """
+        if not ruta:
+            return
+        tipo, id_str = ruta[-1].split(":")
+        self._menu_contextual_componente(event, tipo, int(id_str), preparar_volver,
+                                         permutar_factory, ruta)
+
+    def _menu_contextual_desde_celda(self, ruta, clave_nutriente, valor_total, pct_efectivo,
+                                     nombre, event, preparar_volver=None, permutar_factory=None,
+                                     accion_solver=None):
+        """
+        Para MatrizNutricional (on_menu_contextual_celda): clic derecho
+        sobre una celda de nutriente (fila × columna) — el mismo menú de
+        "Ver ficha"/"Permutar componente" de cualquier columna, más una
+        tercera opción, "Solver / Buscar objetivo", con la fila (nutriente)
+        y la columna (componente) de esa celda ya preseleccionadas.
+
+        `accion_solver(ruta, clave_nutriente, valor_total, pct_efectivo,
+        nombre, event)`: se llama solo si el usuario elige esa opción —
+        abre el modal rápido de valor deseado y resuelve/aplica.
+        """
+        if not ruta:
+            return
+        tipo, id_str = ruta[-1].split(":")
+        solver_cb = ((lambda: accion_solver(ruta, clave_nutriente, valor_total,
+                                            pct_efectivo, nombre, event))
+                    if accion_solver is not None else None)
+        self._menu_contextual_componente(event, tipo, int(id_str), preparar_volver,
+                                         permutar_factory, ruta, solver_cb)
+
+    def _bind_menu_contextual_treeview(self, tree, resolver, preparar_volver=None,
+                                       permutar_factory=None):
+        """
+        Activa el clic derecho (<Button-3>, y <Button-2> para macOS) sobre
+        las filas de `tree`: selecciona la fila bajo el cursor
+        (identify_row) y abre "Ver ficha" si `resolver(iid) -> (tipo, id)`
+        identifica un componente para esa fila (None = fila sin componente,
+        ej. "Sin componentes").
+        """
+        def _clic_derecho(event):
+            iid = tree.identify_row(event.y)
+            if not iid:
+                return
+            tree.selection_set(iid)
+            resultado = resolver(iid)
+            if resultado is None:
+                return
+            tipo, comp_id = resultado
+            self._menu_contextual_componente(event, tipo, comp_id, preparar_volver,
+                                             permutar_factory)
+        tree.bind("<Button-3>", _clic_derecho)
+        tree.bind("<Button-2>", _clic_derecho)
+
+    def _reemplazar_en_lista(self, lista, tipo_viejo, id_viejo, nuevo_tipo, nuevo_id, nuevo_nombre) -> bool:
+        """
+        En `lista` (formato de receta: [{"tipo","id","nombre","pct"}, ...]),
+        reemplaza el componente (tipo_viejo, id_viejo) por (nuevo_tipo,
+        nuevo_id, nuevo_nombre) conservando su % exacto. Si el reemplazo ya
+        estaba en la misma lista, suma ambas proporciones en una sola fila
+        en vez de dejar una fila duplicada. Retorna False si no encontró
+        el componente a reemplazar.
+        """
+        idx_viejo = next((i for i, f in enumerate(lista)
+                         if f["tipo"] == tipo_viejo and f["id"] == id_viejo), None)
+        if idx_viejo is None:
+            return False
+        pct = lista[idx_viejo]["pct"]
+        idx_existente = next((i for i, f in enumerate(lista)
+                             if i != idx_viejo and f["tipo"] == nuevo_tipo
+                             and f["id"] == nuevo_id), None)
+        del lista[idx_viejo]
+        if idx_existente is not None:
+            if idx_existente > idx_viejo:
+                idx_existente -= 1
+            lista[idx_existente]["pct"] += pct
+        else:
+            lista.append({"tipo": nuevo_tipo, "id": nuevo_id, "nombre": nuevo_nombre, "pct": pct})
+        return True
+
+    def _mostrar_selector_reemplazo(self, excluir_tipo, excluir_id, validar_ciclo=None):
+        """
+        Modal bloqueante para "Permutar componente": buscador en tiempo
+        real + filtro por tipo sobre el catálogo (mismo formato/categoría
+        que _opciones_componentes), excluyendo el propio componente que se
+        está reemplazando.
+
+        `validar_ciclo(comp_id) -> str|None`: solo se invoca si el elegido
+        es un Producto — si retorna un mensaje, se muestra como error y el
+        modal sigue abierto (no se puede confirmar esa elección).
+
+        Retorna (tipo, id, nombre) o None si se cancela.
+        """
+        opciones_todas = {
+            etiqueta: datos for etiqueta, datos in self._opciones_componentes().items()
+            if not (datos[0] == excluir_tipo and datos[1] == excluir_id)
+        }
+
+        ventana = tk.Toplevel(self)
+        ventana.title("Permutar componente")
+        ventana.geometry("520x480")
+        ventana.config(bg=COLOR_BG)
+        ventana.transient(self)
+        ventana.grab_set()
+
+        tk.Label(ventana, text="Reemplazar por:", font=FONT_TITULO, bg=COLOR_BG).pack(
+            anchor="w", padx=15, pady=(14, 4))
+
+        fila_filtro = tk.Frame(ventana, bg=COLOR_BG)
+        fila_filtro.pack(fill="x", padx=15, pady=(0, 6))
+        tipo_var = tk.StringVar(value="todos")
+
+        e_buscar = tk.Entry(ventana, font=FONT_NORMAL, relief="solid", bd=1)
+        e_buscar.pack(fill="x", padx=15, pady=(0, 6))
+
+        frame_lista = tk.Frame(ventana, bg=COLOR_BG)
+        frame_lista.pack(fill="both", expand=True, padx=15, pady=(0, 8))
+        lista_w = tk.Listbox(frame_lista, font=FONT_NORMAL, activestyle="none",
+                             selectbackground=COLOR_ACENTO)
+        sb = ttk.Scrollbar(frame_lista, orient="vertical", command=lista_w.yview)
+        lista_w.configure(yscrollcommand=sb.set)
+        lista_w.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        etiquetas_filtradas: list[str] = []
+
+        def _filtrar(_event=None):
+            texto = e_buscar.get().strip().lower()
+            tipo_sel = tipo_var.get()
+            etiquetas_filtradas.clear()
+            lista_w.delete(0, tk.END)
+            for etiqueta, datos in sorted(opciones_todas.items(), key=lambda kv: kv[0].lower()):
+                if tipo_sel != "todos" and datos[0] != tipo_sel:
+                    continue
+                if texto and texto not in etiqueta.lower():
+                    continue
+                etiquetas_filtradas.append(etiqueta)
+                lista_w.insert(tk.END, etiqueta)
+
+        for valor, etiqueta in (("todos", "Todos"), ("ingrediente", "Ingredientes"),
+                                ("producto", "Productos")):
+            tk.Radiobutton(fila_filtro, text=etiqueta, variable=tipo_var, value=valor,
+                           font=FONT_NORMAL, bg=COLOR_BG, fg=COLOR_TEXTO,
+                           selectcolor="#FFFFFF", activebackground=COLOR_BG,
+                           command=_filtrar).pack(side="left", padx=(0, 10))
+
+        e_buscar.bind("<KeyRelease>", _filtrar)
+        _filtrar()
+
+        resultado = {"valor": None}
+
+        def _confirmar(_event=None):
+            sel = lista_w.curselection()
+            if not sel:
+                return
+            etiqueta = etiquetas_filtradas[sel[0]]
+            tipo, comp_id, nombre = opciones_todas[etiqueta]
+            if tipo == "producto" and validar_ciclo is not None:
+                error = validar_ciclo(comp_id)
+                if error:
+                    messagebox.showerror("No se puede permutar", error)
+                    return
+            resultado["valor"] = (tipo, comp_id, nombre)
+            ventana.destroy()
+
+        lista_w.bind("<Double-1>", _confirmar)
+
+        fila_botones = tk.Frame(ventana, bg=COLOR_BG)
+        fila_botones.pack(fill="x", padx=15, pady=(0, 12))
+        self._boton(fila_botones, "Cancelar", ventana.destroy, ancho=14).pack(side="left")
+        self._boton(fila_botones, "✓ Reemplazar", _confirmar,
+                   color_bg=COLOR_EXITO, color_fg="white", ancho=16).pack(side="right")
+
+        self.wait_window(ventana)
+        return resultado["valor"]
+
+    def _preguntar_modo_guardado_permuta(self, nombre_dueño) -> str | None:
+        """
+        Modal bloqueante de 3 botones para cambios hechos desde la Vista de
+        Detalle (fuera del editor, escriben directo a la base) — "Permutar
+        componente" y "Solver / Buscar objetivo": ¿modificar la receta
+        actual (afecta a cualquier otro producto que también la use) o
+        crear una nueva versión (no afecta a nadie más)?
+        Retorna "actual" | "nueva" | None (canceló).
+        """
+        ventana = tk.Toplevel(self)
+        ventana.title("Guardar cambio")
+        ventana.config(bg=COLOR_BG)
+        ventana.transient(self)
+        ventana.grab_set()
+        tk.Label(ventana, text=f"¿Cómo guardar el cambio en '{nombre_dueño}'?",
+                font=FONT_NORMAL, bg=COLOR_BG, wraplength=420,
+                justify="left").pack(padx=15, pady=(14, 10))
+
+        resultado = {"valor": None}
+
+        def _elegir(valor):
+            resultado["valor"] = valor
+            ventana.destroy()
+
+        fila = tk.Frame(ventana, bg=COLOR_BG)
+        fila.pack(padx=15, pady=(0, 14))
+        self._boton(fila, "Cancelar", ventana.destroy, ancho=12).pack(side="left", padx=4)
+        self._boton(fila, "Receta actual", lambda: _elegir("actual"), ancho=16
+                   ).pack(side="left", padx=4)
+        self._boton(fila, "Nueva versión", lambda: _elegir("nueva"),
+                   color_bg=COLOR_EXITO, color_fg="white", ancho=16).pack(side="left", padx=4)
+
+        ventana.update_idletasks()
+        ventana.geometry(f"{max(ventana.winfo_reqwidth() + 20, 460)}x{ventana.winfo_reqheight()}")
+        self.wait_window(ventana)
+        return resultado["valor"]
+
+    def _mostrar_dialogo_rapido_objetivo(self, nombre_nutriente, valor_actual_total,
+                                         nombre_componente, pct_actual_componente,
+                                         on_confirmar, event=None):
+        """
+        Modal compacto para "Solver / Buscar objetivo" desde el menú
+        contextual de una celda de la matriz: fila y columna ya vienen
+        preseleccionadas (se muestran, no se eligen), un único campo
+        editable con foco automático y Enter para confirmar.
+        `on_confirmar(valor_deseado: float)` se llama al confirmar.
+        """
+        ventana = tk.Toplevel(self)
+        ventana.title("Buscar Objetivo")
+        ventana.config(bg=COLOR_BG)
+        ventana.transient(self)
+        ventana.grab_set()
+        if event is not None:
+            ventana.geometry(f"+{max(event.x_root - 20, 0)}+{max(event.y_root - 20, 0)}")
+
+        tk.Label(ventana, text=f"Nutriente objetivo: {nombre_nutriente}", font=FONT_BOLD,
+                bg=COLOR_BG, wraplength=360, justify="left").pack(
+                    anchor="w", padx=15, pady=(14, 0))
+        tk.Label(ventana, text=f"Actual: {valor_actual_total:.3f} / 100 g",
+                font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575").pack(anchor="w", padx=15)
+
+        tk.Label(ventana, text=f"Componente a ajustar: {nombre_componente}", font=FONT_BOLD,
+                bg=COLOR_BG, wraplength=360, justify="left").pack(
+                    anchor="w", padx=15, pady=(8, 0))
+        tk.Label(ventana, text=f"% actual: {pct_actual_componente:.2f}%",
+                font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575").pack(anchor="w", padx=15)
+
+        fila_valor = tk.Frame(ventana, bg=COLOR_BG)
+        fila_valor.pack(fill="x", padx=15, pady=(10, 4))
+        tk.Label(fila_valor, text="Valor deseado (/100g):", font=FONT_NORMAL,
+                bg=COLOR_BG).pack(side="left")
+        e_valor = tk.Entry(fila_valor, font=FONT_NORMAL, width=12, relief="solid", bd=1)
+        e_valor.pack(side="left", padx=(6, 0))
+        e_valor.insert(0, f"{valor_actual_total:.4g}")
+        e_valor.select_range(0, tk.END)
+        e_valor.focus_set()
+
+        def _confirmar(_event=None):
+            try:
+                valor = float(e_valor.get().strip().replace(",", "."))
+            except ValueError:
+                messagebox.showerror("Error", "Ingresa un valor numérico válido.")
+                return
+            ventana.destroy()
+            on_confirmar(valor)
+
+        e_valor.bind("<Return>", _confirmar)
+
+        fila_botones = tk.Frame(ventana, bg=COLOR_BG)
+        fila_botones.pack(fill="x", padx=15, pady=(8, 14))
+        self._boton(fila_botones, "Cancelar", ventana.destroy, ancho=12).pack(side="left")
+        self._boton(fila_botones, "🎯 Calcular y aplicar", _confirmar,
+                   color_bg=COLOR_ACENTO, color_fg="white", ancho=20).pack(side="right")
+
+        ventana.update_idletasks()
+        ventana.geometry(f"{max(ventana.winfo_reqwidth() + 20, 380)}x{ventana.winfo_reqheight()}")
+
     def _productos_catalogo(self, s) -> list[Producto]:
         """
         Un Producto por familia — el de mayor version_numero ("activa" por
@@ -233,12 +575,17 @@ class AppNutricion(tk.Tk):
         interno), excepto la familia completa del propio Producto en edición
         (evita auto-referencia directa, incluso contra otra de sus versiones).
 
-        Retorna {etiqueta_con_badge: (tipo, id, nombre_sin_badge)}.
+        Cada etiqueta cierra con "[Tipo · Categoría]" (ej. "Harina de Avena
+        - Molino XYZ [Ingrediente · Harinas]") para que el buscador deje ver
+        la categoría sin tener que abrir cada ficha.
+
+        Retorna {etiqueta: (tipo, id, nombre_sin_badge)}.
         """
         opciones = {}
         with Session(engine) as s:
             for ing in s.query(Ingrediente).order_by(Ingrediente.nombre).all():
-                opciones[f"{self.BADGE_ING} {ing.id_unico}"] = (
+                cat = ing.categoria.nombre if ing.categoria else "Sin categoría"
+                opciones[f"{ing.id_unico} [Ingrediente · {cat}]"] = (
                     "ingrediente", ing.id, ing.id_unico)
             familia_excluida = None
             if excluir_prod_id is not None:
@@ -248,9 +595,358 @@ class AppNutricion(tk.Tk):
             for p in self._productos_catalogo(s):
                 if p.familia_id == familia_excluida:
                     continue
-                opciones[f"{self.BADGE_PROD} {p.nombre}"] = (
+                cat = p.categoria.nombre if p.categoria else "Sin categoría"
+                opciones[f"{p.nombre} [Producto · {cat}]"] = (
                     "producto", p.id, p.nombre)
         return opciones
+
+    def _config_global(self) -> dict:
+        """
+        {"unidad_vida_util", "texto_trazas_planta", "planta_certificada_kosher",
+        "planta_certificada_halal", "planta_certificada_sin_gluten"} del
+        registro único (id=1) de ConfiguracionGlobal. main.py ya lo asegura
+        al iniciar la app; si de todos modos no existe (ej. un script que
+        no pasó por ahí), se crea aquí con los valores por defecto.
+        """
+        with Session(engine) as s:
+            cfg = s.get(ConfiguracionGlobal, 1)
+            if cfg is None:
+                cfg = ConfiguracionGlobal(id=1)
+                s.add(cfg)
+                s.commit()
+            return {"unidad_vida_util": cfg.unidad_vida_util,
+                    "texto_trazas_planta": cfg.texto_trazas_planta,
+                    "planta_certificada_kosher": cfg.planta_certificada_kosher,
+                    "planta_certificada_halal": cfg.planta_certificada_halal,
+                    "planta_certificada_sin_gluten": cfg.planta_certificada_sin_gluten}
+
+    def _etiqueta_vida_util(self, unidad: str, manual: bool = False) -> str:
+        """"Vida útil (días)" / "Vida útil manual (semanas, opcional)" etc."""
+        unidad_txt = UNIDAD_ETIQUETA.get(unidad, "Días").lower()
+        if manual:
+            return f"Vida útil manual ({unidad_txt}, opcional)"
+        return f"Vida útil ({unidad_txt})"
+
+    def _dias_a_texto(self, dias: int | None, unidad: str) -> str:
+        """Días (como se guardan) -> texto en la unidad activa, para mostrar
+        o precargar un campo (sin decimales innecesarios: "2", no "2.0")."""
+        if dias is None:
+            return ""
+        return f"{dias / UNIDAD_DIVISOR.get(unidad, 1):g}"
+
+    def _texto_a_dias(self, texto: str, unidad: str) -> int | None:
+        """Texto ingresado en la unidad activa -> días, para guardar en la base."""
+        texto = texto.strip()
+        if not texto:
+            return None
+        valor = float(texto.replace(",", "."))
+        return round(valor * UNIDAD_DIVISOR.get(unidad, 1))
+
+    def _mapa_categorias(self) -> dict[str, int | None]:
+        """{etiqueta: id} para los combos de categoría — siempre empieza con
+        el centinela SIN_CATEGORIA -> None."""
+        with Session(engine) as s:
+            cats = s.query(Categoria).order_by(Categoria.nombre).all()
+        mapa: dict[str, int | None] = {SIN_CATEGORIA: None}
+        mapa.update({c.nombre: c.id for c in cats})
+        return mapa
+
+    def _refrescar_combo_categoria(self, combo, var, mapa: dict):
+        """
+        Abre el gestor de categorías (modal, bloquea hasta cerrarse) y, al
+        volver, refresca `combo`/`mapa` en el sitio con lo que haya quedado
+        — así el '+' de un formulario no obliga a cerrarlo y reabrirlo para
+        ver una categoría nueva/renombrada/eliminada.
+        """
+        self.mostrar_gestor_categorias()
+        mapa.clear()
+        mapa.update(self._mapa_categorias())
+        combo["values"] = list(mapa)
+        if var.get() not in mapa:
+            var.set(SIN_CATEGORIA)
+
+    def _insertar_agrupado_por_categoria(self, tree, nodo_padre, items, texto_item, abrir):
+        """
+        Inserta `items` bajo `nodo_padre` del árbol explorador, agrupados en
+        subcarpetas colapsables por categoría (alfabético; "Sin Categoría"
+        al final). Cada item debe tener `.categoria` (o None).
+
+        Retorna [(iid_hoja, item), ...] para que el llamador registre sus
+        propios nodos en self._tree_nodos.
+        """
+        grupos: dict[str, list] = {}
+        for item in items:
+            nombre_cat = item.categoria.nombre if item.categoria else "Sin Categoría"
+            grupos.setdefault(nombre_cat, []).append(item)
+
+        resultado = []
+        for nombre_cat in sorted(grupos, key=lambda n: (n == "Sin Categoría", n.lower())):
+            nodo_cat = tree.insert(nodo_padre, "end", text=f"📁 {nombre_cat}", open=abrir)
+            for item in grupos[nombre_cat]:
+                iid = tree.insert(nodo_cat, "end", text=texto_item(item))
+                resultado.append((iid, item))
+        return resultado
+
+    def _categoria_crear(self, nombre: str) -> bool:
+        """Crea una categoría nueva. False (con aviso) si vacía o duplicada."""
+        nombre = nombre.strip()
+        if not nombre:
+            messagebox.showerror("Error de validación",
+                                 "El nombre de la categoría no puede quedar vacío.")
+            return False
+        with Session(engine) as s:
+            s.add(Categoria(nombre=nombre))
+            try:
+                s.commit()
+            except IntegrityError:
+                messagebox.showerror("Duplicado", "Ya existe una categoría con ese nombre.")
+                return False
+        return True
+
+    def _categoria_renombrar(self, cat_id: int, nuevo: str) -> bool:
+        """Renombra una categoría existente. False (con aviso) si vacío o duplicado."""
+        nuevo = nuevo.strip()
+        if not nuevo:
+            messagebox.showerror("Error de validación", "El nombre no puede quedar vacío.")
+            return False
+        with Session(engine) as s:
+            duplicado = (s.query(Categoria)
+                        .filter(Categoria.nombre == nuevo, Categoria.id != cat_id).first())
+            if duplicado:
+                messagebox.showerror("Duplicado", "Ya existe una categoría con ese nombre.")
+                return False
+            cat = s.get(Categoria, cat_id)
+            if cat is None:
+                return False
+            cat.nombre = nuevo
+            s.commit()
+        return True
+
+    def _categoria_eliminar(self, cat_id: int, confirmar: bool = True) -> bool:
+        """
+        Elimina una categoría. Los Ingrediente/Producto que la usaban quedan
+        con categoria_id=NULL ("Sin categoría") — nunca se borran. Se
+        desclasifican ANTES del DELETE porque esta base no activa el
+        pragma foreign_keys, así que un ON DELETE declarado en el modelo no
+        se ejecutaría solo.
+        """
+        with Session(engine) as s:
+            cat = s.get(Categoria, cat_id)
+            if cat is None:
+                return False
+            nombre = cat.nombre
+            n_ing = s.query(Ingrediente).filter_by(categoria_id=cat_id).count()
+            n_prod = s.query(Producto).filter_by(categoria_id=cat_id).count()
+        if confirmar:
+            aviso = f"¿Eliminar la categoría '{nombre}'?"
+            if n_ing or n_prod:
+                aviso += (f"\n\n{n_ing + n_prod} ítem(s) quedarán como "
+                         "\"Sin categoría\" (no se borran).")
+            if not messagebox.askyesno("Confirmar eliminación", aviso):
+                return False
+        with Session(engine) as s:
+            s.query(Ingrediente).filter_by(categoria_id=cat_id).update({"categoria_id": None})
+            s.query(Producto).filter_by(categoria_id=cat_id).update({"categoria_id": None})
+            cat = s.get(Categoria, cat_id)
+            if cat is not None:
+                s.delete(cat)
+            s.commit()
+        return True
+
+    def mostrar_gestor_categorias(self):
+        """
+        CRUD de categorías en un modal bloqueante (grab_set + wait_window) —
+        la lógica vive en _categoria_crear/_renombrar/_eliminar, esto solo
+        conecta los widgets.
+        """
+        ventana = tk.Toplevel(self)
+        ventana.title("Gestor de Categorías")
+        ventana.geometry("420x420")
+        ventana.config(bg=COLOR_BG)
+        ventana.transient(self)
+        ventana.grab_set()
+
+        tk.Label(ventana, text="Categorías", font=FONT_TITULO, bg=COLOR_BG).pack(
+            anchor="w", padx=15, pady=(14, 4))
+
+        frame_lista = tk.Frame(ventana, bg=COLOR_BG)
+        frame_lista.pack(fill="both", expand=True, padx=15, pady=4)
+        lista = tk.Listbox(frame_lista, font=FONT_NORMAL, activestyle="none",
+                           selectbackground=COLOR_ACENTO)
+        sb = ttk.Scrollbar(frame_lista, orient="vertical", command=lista.yview)
+        lista.configure(yscrollcommand=sb.set)
+        lista.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        ids_por_fila: list[int] = []
+
+        def _recargar():
+            lista.delete(0, tk.END)
+            ids_por_fila.clear()
+            with Session(engine) as s:
+                for c in s.query(Categoria).order_by(Categoria.nombre).all():
+                    lista.insert(tk.END, c.nombre)
+                    ids_por_fila.append(c.id)
+
+        fila_nueva = tk.Frame(ventana, bg=COLOR_BG)
+        fila_nueva.pack(fill="x", padx=15, pady=(4, 8))
+        e_nueva = tk.Entry(fila_nueva, font=FONT_NORMAL, relief="solid", bd=1)
+        e_nueva.pack(side="left", fill="x", expand=True)
+
+        def _agregar():
+            if self._categoria_crear(e_nueva.get()):
+                e_nueva.delete(0, tk.END)
+                _recargar()
+        self._boton(fila_nueva, "➕ Agregar", _agregar,
+                   color_bg=COLOR_ACENTO, color_fg="white", ancho=12).pack(side="left", padx=(6, 0))
+
+        def _renombrar():
+            sel = lista.curselection()
+            if not sel:
+                messagebox.showerror("Sin selección", "Selecciona una categoría para renombrar.")
+                return
+            cat_id = ids_por_fila[sel[0]]
+            nuevo = simpledialog.askstring("Renombrar categoría", "Nuevo nombre:",
+                                           initialvalue=lista.get(sel[0]), parent=ventana)
+            if nuevo is None:
+                return
+            if self._categoria_renombrar(cat_id, nuevo):
+                _recargar()
+
+        def _eliminar():
+            sel = lista.curselection()
+            if not sel:
+                messagebox.showerror("Sin selección", "Selecciona una categoría para eliminar.")
+                return
+            if self._categoria_eliminar(ids_por_fila[sel[0]]):
+                _recargar()
+
+        fila_acciones = tk.Frame(ventana, bg=COLOR_BG)
+        fila_acciones.pack(fill="x", padx=15, pady=(0, 8))
+        self._boton(fila_acciones, "✎ Renombrar", _renombrar, ancho=14).pack(side="left")
+        self._boton(fila_acciones, "🗑️ Eliminar", _eliminar,
+                   color_bg=COLOR_PELIGRO, color_fg="white", ancho=14).pack(side="left", padx=(6, 0))
+
+        self._boton(ventana, "Cerrar", ventana.destroy, ancho=14).pack(pady=(0, 12))
+
+        _recargar()
+        self.wait_window(ventana)
+
+    def mostrar_configuracion_global(self):
+        """
+        Modal bloqueante: unidad de visualización/ingreso de vida útil (la
+        base de datos siempre guarda en días) y la leyenda única de trazas
+        de contaminación cruzada de toda la planta.
+        """
+        cfg = self._config_global()
+
+        ventana = tk.Toplevel(self)
+        ventana.title("Configuración Global")
+        ventana.geometry("560x680")
+        ventana.config(bg=COLOR_BG)
+        ventana.transient(self)
+        ventana.grab_set()
+
+        tk.Label(ventana, text="Configuración Global de Planta", font=FONT_TITULO,
+                 bg=COLOR_BG).pack(anchor="w", padx=15, pady=(14, 6))
+
+        lf_unidad = tk.LabelFrame(ventana, text=" Unidad de Vida Útil ", bg=COLOR_BG,
+                                  font=FONT_NORMAL, fg=COLOR_TEXTO)
+        lf_unidad.pack(fill="x", padx=15, pady=5)
+        tk.Label(lf_unidad,
+                 text="La base de datos siempre guarda la vida útil en días; esto solo "
+                      "cambia cómo se muestra y se ingresa en formularios y fichas.",
+                 font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575", wraplength=500,
+                 justify="left").pack(anchor="w", padx=8, pady=(6, 2))
+        unidad_var = tk.StringVar(value=cfg["unidad_vida_util"])
+        fila_unidad = tk.Frame(lf_unidad, bg=COLOR_BG)
+        fila_unidad.pack(fill="x", padx=8, pady=(0, 8))
+        for valor in UNIDADES_VIDA_UTIL:
+            tk.Radiobutton(fila_unidad, text=UNIDAD_ETIQUETA.get(valor, valor.capitalize()),
+                           variable=unidad_var, value=valor, font=FONT_NORMAL, bg=COLOR_BG,
+                           fg=COLOR_TEXTO, selectcolor="#FFFFFF", activebackground=COLOR_BG
+                           ).pack(side="left", padx=(0, 14))
+
+        lf_cert = tk.LabelFrame(ventana, text=" Certificaciones Vigentes de la Planta ",
+                               bg=COLOR_BG, font=FONT_NORMAL, fg=COLOR_TEXTO)
+        lf_cert.pack(fill="x", padx=15, pady=5)
+        tk.Label(lf_cert,
+                 text="Cumplir con los insumos no basta para declarar estas propiedades "
+                      "en el etiquetado sin la certificación de planta correspondiente.",
+                 font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575", wraplength=500,
+                 justify="left").pack(anchor="w", padx=8, pady=(6, 2))
+        var_kosher = tk.BooleanVar(value=cfg["planta_certificada_kosher"])
+        var_halal = tk.BooleanVar(value=cfg["planta_certificada_halal"])
+        var_sin_gluten = tk.BooleanVar(value=cfg["planta_certificada_sin_gluten"])
+        for var, texto in ((var_kosher, "Planta con certificación Kosher vigente"),
+                           (var_halal, "Planta con certificación Halal vigente"),
+                           (var_sin_gluten,
+                            "Planta certificada / validada Libre de Gluten (Sin TACC)")):
+            tk.Checkbutton(lf_cert, text=f"  {texto}", variable=var,
+                           font=FONT_NORMAL, bg=COLOR_BG, fg=COLOR_TEXTO,
+                           selectcolor="#FFFFFF", activebackground=COLOR_BG,
+                           anchor="w").pack(anchor="w", padx=4, pady=(0, 4))
+
+        lf_trazas = tk.LabelFrame(ventana, text=" Trazas de Contaminación Cruzada (Planta) ",
+                                  bg=COLOR_BG, font=FONT_NORMAL, fg=COLOR_TEXTO)
+        lf_trazas.pack(fill="both", expand=True, padx=15, pady=5)
+        tk.Label(lf_trazas,
+                 text="Leyenda única que se agrega a la etiqueta de TODOS los productos — "
+                      "ya no se declara por ingrediente ni por producto individual.",
+                 font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575", wraplength=500,
+                 justify="left").pack(anchor="w", padx=8, pady=(6, 2))
+
+        txt_trazas = tk.Text(lf_trazas, font=FONT_NORMAL, height=4, wrap="word",
+                             relief="solid", bd=1)
+        txt_trazas.pack(fill="x", padx=8, pady=(0, 4))
+        txt_trazas.insert("1.0", cfg["texto_trazas_planta"] or "")
+
+        tk.Label(lf_trazas, text="Agregar rápido (alérgenos oficiales):",
+                 font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575").pack(
+                     anchor="w", padx=8, pady=(4, 2))
+        fila_rapidos = tk.Frame(lf_trazas, bg=COLOR_BG)
+        fila_rapidos.pack(fill="x", padx=8, pady=(0, 8))
+
+        def _agregar_frase(nombre_alergeno):
+            # Solo agrega si no está ya — el texto sigue siendo libremente
+            # editable, esto es apenas una ayuda para armarlo más rápido.
+            frase = f"Elaborado en líneas que también procesan {nombre_alergeno}."
+            actual = txt_trazas.get("1.0", "end-1c").strip()
+            if frase in actual:
+                return
+            nuevo = f"{actual} {frase}".strip() if actual else frase
+            txt_trazas.delete("1.0", "end")
+            txt_trazas.insert("1.0", nuevo)
+
+        nombres_alergenos = sorted({n for n, t in DECLARABLES.values() if t == TIPO_ALERGENO})
+        for i, nombre in enumerate(nombres_alergenos):
+            tk.Button(fila_rapidos, text=f"+ {nombre}", font=FONT_PEQUEÑA,
+                     command=lambda n=nombre: _agregar_frase(n),
+                     bg="#E0E0E0", relief="flat", cursor="hand2"
+                     ).grid(row=i // 4, column=i % 4, sticky="w", padx=2, pady=2)
+
+        def _guardar():
+            with Session(engine) as s:
+                cfg_db = s.get(ConfiguracionGlobal, 1)
+                if cfg_db is None:
+                    cfg_db = ConfiguracionGlobal(id=1)
+                    s.add(cfg_db)
+                cfg_db.unidad_vida_util = unidad_var.get()
+                cfg_db.texto_trazas_planta = txt_trazas.get("1.0", "end-1c").strip()
+                cfg_db.planta_certificada_kosher = var_kosher.get()
+                cfg_db.planta_certificada_halal = var_halal.get()
+                cfg_db.planta_certificada_sin_gluten = var_sin_gluten.get()
+                s.commit()
+            messagebox.showinfo("✅ Guardado", "Configuración global actualizada.")
+            ventana.destroy()
+
+        fila_botones = tk.Frame(ventana, bg=COLOR_BG)
+        fila_botones.pack(fill="x", padx=15, pady=(4, 12))
+        self._boton(fila_botones, "Cancelar", ventana.destroy, ancho=14).pack(side="left")
+        self._boton(fila_botones, "💾 Guardar Configuración", _guardar,
+                   color_bg=COLOR_EXITO, color_fg="white", ancho=22).pack(side="right")
+
+        self.wait_window(ventana)
 
     def _construir_selector_version(self, parent, s, p, on_cambiar):
         """
@@ -295,6 +991,13 @@ class AppNutricion(tk.Tk):
         self._boton(fila, "⤴ Guardar como producto nuevo",
                    lambda: self._prod_extraer_como_producto_nuevo(p.id),
                    ancho=26).pack(side="left", padx=(8, 0))
+
+        def _eliminar():
+            activa_id = self._prod_eliminar_version(p.id, p.familia_id)
+            if activa_id is not None:
+                on_cambiar(activa_id)
+        self._boton(fila, "🗑 Eliminar versión", _eliminar,
+                   color_bg=COLOR_PELIGRO, color_fg="white", ancho=18).pack(side="left", padx=(8, 0))
         return fila
 
     def _prod_renombrar_version(self, prod_id, familia_id, nota_actual) -> bool:
@@ -325,6 +1028,57 @@ class AppNutricion(tk.Tk):
             p.version_nota = nuevo
             s.commit()
         return True
+
+    def _prod_eliminar_version(self, prod_id, familia_id) -> int | None:
+        """
+        Elimina la versión `prod_id` de su familia — nunca la última: si no
+        queda ninguna otra, avisa y no hace nada. Si algún otro Producto la
+        usa como componente hijo, pide confirmar listando esos padres y
+        repuntea esas referencias a la versión que quede activa (la de
+        mayor version_numero restante) antes de borrar — esa misma versión
+        pasa a ser la activa del catálogo (se deriva automáticamente, no
+        hay que marcar nada aparte) y a la que vuelve la ficha.
+
+        Retorna el id de la versión activa resultante, o None si se
+        canceló o se bloqueó (nada que hacer en ese caso).
+        """
+        with Session(engine) as s:
+            version = s.get(Producto, prod_id)
+            if version is None:
+                return None
+            nombre_version = version.etiqueta_version
+            nombre_producto = version.nombre
+
+            hermanas = (s.query(Producto)
+                       .filter(Producto.familia_id == familia_id, Producto.id != prod_id)
+                       .order_by(Producto.version_numero.desc()).all())
+            if not hermanas:
+                messagebox.showwarning(
+                    "No se puede eliminar",
+                    "No se puede eliminar la única versión del producto. Para borrar "
+                    "el producto completo, utiliza el botón Eliminar del explorador.")
+                return None
+            activa_id = hermanas[0].id
+
+            padres = (s.query(RecetaProducto.padre_id)
+                     .filter(RecetaProducto.hijo_id == prod_id).distinct().all())
+            nombres_padres = [s.get(Producto, pid).nombre for (pid,) in padres]
+
+        mensaje = (f"¿Está seguro de eliminar la versión '{nombre_version}' de "
+                  f"'{nombre_producto}'? Esta acción no se puede deshacer.")
+        if nombres_padres:
+            mensaje += ("\n\nEstá en uso como componente de: " + ", ".join(nombres_padres) +
+                       ".\nEsas referencias se reasignarán a la versión que quede activa.")
+        if not messagebox.askyesno("Confirmar eliminación", mensaje):
+            return None
+
+        with Session(engine) as s:
+            if nombres_padres:
+                s.query(RecetaProducto).filter_by(hijo_id=prod_id).update({"hijo_id": activa_id})
+            version = s.get(Producto, prod_id)
+            s.delete(version)
+            s.commit()
+        return activa_id
 
     def _prod_extraer_como_producto_nuevo(self, prod_id):
         """
@@ -395,18 +1149,20 @@ class AppNutricion(tk.Tk):
 
     def _construir_desglose_caducidad(self, parent, prod_id, expandido=False):
         """
-        Resumen de vida útil + lista (de menor a mayor semanas) de los componentes
-        directos del producto. Doble clic en un producto baja un nivel.
-        La lista se despliega al hacer clic en la vida útil.
+        Resumen de vida útil + lista (de menor a mayor duración) de los
+        componentes directos del producto. Doble clic en un producto baja
+        un nivel. La lista se despliega al hacer clic en la vida útil.
         """
+        unidad = self._config_global()["unidad_vida_util"]
+        sufijo = UNIDAD_ETIQUETA.get(unidad, "Días").lower()
         with Session(engine) as s:
             p = s.get(Producto, prod_id)
-            efectiva = p.semanas_caducidad_efectiva()
-            calculada = p.semanas_caducidad_calculada()
-            override = p.semanas_caducidad_override
-            comps = p.componentes_caducidad()
+            efectiva = p.vida_util_dias_efectiva()
+            calculada = p.vida_util_dias_calculada()
+            override = p.vida_util_dias_override
+            comps = p.componentes_vida_util()
 
-        fmt = lambda v: f"{v} sem" if v is not None else "sin dato"
+        fmt = lambda v: f"{self._dias_a_texto(v, unidad)} {sufijo}" if v is not None else "sin dato"
         txt = f"Vida útil: {fmt(efectiva)}"
         color = "#555555"
         if override is not None:
@@ -436,21 +1192,21 @@ class AppNutricion(tk.Tk):
         lbl.bind("<Button-1>", alternar)
         frame = tk.Frame(cuerpo, bg=COLOR_BG)
         frame.pack(fill="x", padx=20)
-        tree = ttk.Treeview(frame, columns=("tipo", "nombre", "sem"),
+        tree = ttk.Treeview(frame, columns=("tipo", "nombre", "dias"),
                             show="headings", height=min(max(len(comps), 2), 6))
         tree.heading("tipo", text="Tipo")
         tree.heading("nombre", text="Componente (↓ menor duración)")
-        tree.heading("sem", text="Semanas")
+        tree.heading("dias", text=UNIDAD_ETIQUETA.get(unidad, "Días"))
         tree.column("tipo", width=90, anchor="center")
         tree.column("nombre", width=380)
-        tree.column("sem", width=90, anchor="center")
+        tree.column("dias", width=90, anchor="center")
         tree.pack(fill="x")
         destinos = {}
         for c in comps:
             es_prod = c["tipo"] == "producto"
             iid = tree.insert("", "end", values=(
                 "Producto ▸" if es_prod else "Ingrediente", c["nombre"],
-                c["semanas"] if c["semanas"] is not None else "—"))
+                self._dias_a_texto(c["dias"], unidad) if c["dias"] is not None else "—"))
             if es_prod:
                 destinos[iid] = (c["id"], c["nombre"])
 
@@ -459,7 +1215,7 @@ class AppNutricion(tk.Tk):
             if sel and sel[0] in destinos:
                 pid, nombre = destinos[sel[0]]
                 win = tk.Toplevel(self)
-                win.title(f"Desglose de caducidad — {nombre}")
+                win.title(f"Desglose de vida útil — {nombre}")
                 win.config(bg=COLOR_BG)
                 win.geometry("560x340")
                 tk.Label(win, text=nombre, font=FONT_TITULO, bg=COLOR_BG).pack(pady=(12, 2))
@@ -513,11 +1269,13 @@ class AppNutricion(tk.Tk):
         txt.pack(fill="x", padx=20, pady=(2, 0))
         return txt
 
-    def _construir_bloque_etiquetado(self, parent, ficha):
+    def _construir_bloque_etiquetado(self, parent, ficha, cfg=None):
         """
         Lista de ingredientes aplanada (tabla + string listo para el arte),
-        «Contiene:» en negrilla y cuerpo mayor, trazas en párrafo aparte y
-        desglose desplegable de requerimientos alimentarios.
+        «Contiene:» en negrilla y cuerpo mayor, trazas en párrafo aparte,
+        desglose desplegable de requerimientos alimentarios, y si certifica
+        con la planta (`cfg`, de AppNutricion._config_global()) las
+        declaraciones Kosher/Halal/Libre de Gluten listas para etiquetar.
         """
         tk.Frame(parent, bg="#BDBDBD", height=1).pack(fill="x", padx=20, pady=4)
         marco = tk.Frame(parent, bg=COLOR_BG)
@@ -616,6 +1374,21 @@ class AppNutricion(tk.Tk):
                             values=(etiqueta,
                                     "SÍ CUMPLE" if cumple else "NO CUMPLE",
                                     "—" if cumple else (culpables or "sin ingredientes")))
+
+        # Certificaciones de planta: lo que la receta cumple no siempre basta
+        # para declararlo en el etiquetado sin la certificación vigente.
+        if cfg is not None:
+            resultados_cert = validar_certificaciones_planta(ficha, cfg)
+            if resultados_cert:
+                colores_nivel = {"ok": "#2E7D32", "alerta": COLOR_WARN, "info": "#1565C0"}
+                frame_cert = tk.Frame(marco, bg=COLOR_BG)
+                frame_cert.pack(fill="x", pady=(6, 0))
+                tk.Label(frame_cert, text="Certificaciones de Planta:", font=FONT_BOLD,
+                        bg=COLOR_BG, fg=COLOR_TEXTO).pack(anchor="w")
+                for r in resultados_cert:
+                    tk.Label(frame_cert, text=r["mensaje"], font=FONT_NORMAL, bg=COLOR_BG,
+                            fg=colores_nivel.get(r["nivel"], COLOR_TEXTO), wraplength=680,
+                            justify="left").pack(anchor="w", pady=(2, 0))
 
     def _mostrar_toplevel_nutricional(self, titulo_ventana, nombre_producto,
                                       tabla_100g, tabla_porcion,
@@ -724,7 +1497,7 @@ class AppNutricion(tk.Tk):
 
         # ── Lista de ingredientes aplanada + alérgenos (RSA Art 107) ──
         if ficha is not None:
-            self._construir_bloque_etiquetado(cuerpo, ficha)
+            self._construir_bloque_etiquetado(cuerpo, ficha, cfg=self._config_global())
 
         # ── Descriptores nutricionales (RSA Art 120) ──
         if descriptores:
@@ -817,6 +1590,10 @@ class AppNutricion(tk.Tk):
                     color_bg=COLOR_ACENTO, color_fg="white", ancho=13).pack(side="left", padx=2)
         self._boton(barra, "🗑️ Eliminar", self._eliminar_seleccionado,
                     color_bg=COLOR_PELIGRO, color_fg="white", ancho=12).pack(side="left", padx=2)
+        self._boton(barra, "📁 Categorías", self._abrir_gestor_categorias_desde_arbol,
+                    ancho=14).pack(side="left", padx=2)
+        self._boton(barra, "⚙️ Configuración Global", self.mostrar_configuracion_global,
+                    ancho=22).pack(side="left", padx=2)
 
         self._separador(self.container)
 
@@ -848,10 +1625,11 @@ class AppNutricion(tk.Tk):
 
         nodo_ing = tree.insert("", "end", text="📦 Ingredientes", open=bool(f))
         with Session(engine) as s:
-            for ing in s.query(Ingrediente).order_by(Ingrediente.nombre).all():
-                if f and f not in ing.nombre.lower() and f not in (ing.fabricante or "").lower():
-                    continue
-                iid = tree.insert(nodo_ing, "end", text=f"{ing.nombre} — {ing.fabricante}")
+            ings = [ing for ing in s.query(Ingrediente).order_by(Ingrediente.nombre).all()
+                   if not f or f in ing.nombre.lower() or f in (ing.fabricante or "").lower()]
+            for iid, ing in self._insertar_agrupado_por_categoria(
+                    tree, nodo_ing, ings,
+                    lambda i: f"{i.nombre} — {i.fabricante}", bool(f)):
                 self._tree_nodos[iid] = ("ingrediente", ing.id)
 
         nodo_prod = tree.insert("", "end", text="🧪 Productos", open=bool(f))
@@ -859,17 +1637,25 @@ class AppNutricion(tk.Tk):
         nodo_interno = tree.insert(nodo_prod, "end", text="🔧 Preparaciones / Uso Interno",
                                    open=bool(f))
         with Session(engine) as s:
-            for p in self._productos_catalogo(s):
-                if f and f not in p.nombre.lower():
-                    continue
-                raiz = nodo_vend if p.es_vendible else nodo_interno
-                iid = tree.insert(raiz, "end", text=p.nombre)
+            productos = [p for p in self._productos_catalogo(s)
+                        if not f or f in p.nombre.lower()]
+            vendibles = [p for p in productos if p.es_vendible]
+            internos = [p for p in productos if not p.es_vendible]
+            for iid, p in self._insertar_agrupado_por_categoria(
+                    tree, nodo_vend, vendibles, lambda p: p.nombre, bool(f)):
+                self._tree_nodos[iid] = ("producto", p.id)
+            for iid, p in self._insertar_agrupado_por_categoria(
+                    tree, nodo_interno, internos, lambda p: p.nombre, bool(f)):
                 self._tree_nodos[iid] = ("producto", p.id)
 
         nodo_norm = tree.insert("", "end", text="📋 Normativas")
         self._tree_nodos[nodo_norm] = ("normativas", None)
 
     def _filtrar_arbol(self, event=None):
+        self._poblar_arbol(self._e_buscar_arbol.get())
+
+    def _abrir_gestor_categorias_desde_arbol(self):
+        self.mostrar_gestor_categorias()
         self._poblar_arbol(self._e_buscar_arbol.get())
 
     def _on_seleccion_arbol(self, event=None):
@@ -920,43 +1706,50 @@ class AppNutricion(tk.Tk):
     # VISTAS DE DETALLE (solo lectura, con accesos a Editar / Tabla Nutricional)
     # ══════════════════════════════════════════════════════════════════════════
 
-    def mostrar_detalle_ingrediente(self, ing_id):
+    def mostrar_detalle_ingrediente(self, ing_id, volver_a=None):
+        """
+        `volver_a`: a dónde vuelve el botón "← Volver" — por defecto el
+        explorador, pero quien abre esta ficha desde un menú contextual (ej.
+        clic derecho sobre un componente mientras se edita una receta) puede
+        pasar un callback que reabra esa pantalla exacta en vez de perderla.
+        """
+        volver = volver_a or self.mostrar_menu_principal
         self.limpiar_pantalla()
         with Session(engine) as s:
             ing = s.get(Ingrediente, ing_id)
             if ing is None:
                 messagebox.showerror("Error", "Ingrediente no encontrado.")
-                self.mostrar_menu_principal()
+                volver()
                 return
 
             self._cabecera(
-                ing.nombre, self.mostrar_menu_principal,
+                ing.nombre, volver,
                 [("✏️ Editar", lambda: self.mostrar_formulario("modificar", ing_id=ing.id),
                   {"color_bg": COLOR_ACENTO, "color_fg": "white", "ancho": 12}),
                  ("📋 Clonar", lambda: self.mostrar_formulario("crear_desde_existente", ing_id=ing.id),
                   {"ancho": 12})])
-            tk.Label(self.container, text=f"Fabricante: {ing.fabricante}",
-                    font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575").pack(anchor="w", padx=15)
+            fila_sub = tk.Frame(self.container, bg=COLOR_BG)
+            fila_sub.pack(anchor="w", padx=15)
+            tk.Label(fila_sub, text=f"Fabricante: {ing.fabricante}",
+                    font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575").pack(side="left")
+            tk.Label(fila_sub,
+                    text=f"  📁 {ing.categoria.nombre if ing.categoria else 'Sin categoría'}",
+                    font=FONT_PEQUEÑA, bg=COLOR_BG, fg=COLOR_ACENTO).pack(side="left")
 
             self._separador(self.container)
             notebook = ttk.Notebook(self.container)
             notebook.pack(fill="both", expand=True, padx=10, pady=(0, 6))
 
-            # ── Pestaña 1: General y Macronutrientes ──
+            # ── Pestaña 1: General y Trazabilidad ──
             tab1_outer, tab1, _ = self._crear_scroll_frame(notebook)
-            notebook.add(tab1_outer, text="General y Macronutrientes")
+            notebook.add(tab1_outer, text="General y Trazabilidad")
 
             lf = tk.LabelFrame(tab1, text=" Información General ", bg=COLOR_BG,
                                font=FONT_NORMAL, fg=COLOR_TEXTO)
             lf.pack(fill="x", padx=5, pady=5)
             info = [
-                ("Costo por kg",        f"${ing.costo_kg:,.2f}"),
-                ("Crítico",             "Sí" if ing.critico else "No"),
-                ("Humedad",             f"{ing.humedad_porcentaje * 100.0:.2f}%"),
-                ("Vida útil",           f"{ing.semanas_caducidad} semanas"
-                                        if ing.semanas_caducidad is not None else "—"),
-                ("Ingreso de ficha",    str(ing.fecha_ingreso_ficha or "—")),
-                ("Ficha técnica (PDF)", ing.ruta_pdf_ficha or "—"),
+                ("Costo por kg", f"${ing.costo_kg:,.2f}"),
+                ("Crítico",      "Sí" if ing.critico else "No"),
             ]
             for etiqueta, valor in info:
                 fila = tk.Frame(lf, bg=COLOR_BG)
@@ -966,7 +1759,43 @@ class AppNutricion(tk.Tk):
                 tk.Label(fila, text=valor, font=FONT_NORMAL, bg=COLOR_BG,
                         anchor="w").pack(side="left")
 
-            lf2 = tk.LabelFrame(tab1, text=" Tabla Nutricional Base (por 100 g) ",
+            lf_tz = tk.LabelFrame(tab1, text=" Trazabilidad ", bg=COLOR_BG,
+                                  font=FONT_NORMAL, fg=COLOR_TEXTO)
+            lf_tz.pack(fill="x", padx=5, pady=5)
+            unidad = self._config_global()["unidad_vida_util"]
+            info_tz = [
+                ("Vida útil",
+                 f"{self._dias_a_texto(ing.vida_util_dias, unidad)} "
+                 f"{UNIDAD_ETIQUETA.get(unidad, 'Días').lower()}"
+                 if ing.vida_util_dias is not None else "—"),
+                ("Ingreso de ficha", str(ing.fecha_ingreso_ficha or "—")),
+            ]
+            for etiqueta, valor in info_tz:
+                fila = tk.Frame(lf_tz, bg=COLOR_BG)
+                fila.pack(fill="x", padx=8, pady=2)
+                tk.Label(fila, text=f"{etiqueta}:", font=FONT_NORMAL, bg=COLOR_BG,
+                        width=20, anchor="w").pack(side="left")
+                tk.Label(fila, text=valor, font=FONT_NORMAL, bg=COLOR_BG,
+                        anchor="w").pack(side="left")
+
+            fila_pdf = tk.Frame(lf_tz, bg=COLOR_BG)
+            fila_pdf.pack(fill="x", padx=8, pady=2)
+            tk.Label(fila_pdf, text="Ficha técnica (PDF):", font=FONT_NORMAL, bg=COLOR_BG,
+                    width=20, anchor="w").pack(side="left")
+            self._construir_enlace_pdf(fila_pdf, ing.ruta_pdf_ficha)
+
+            # ── Pestaña 2: Macronutrientes (por 100 g) ──
+            tab2_outer, tab2, _ = self._crear_scroll_frame(notebook)
+            notebook.add(tab2_outer, text="Macronutrientes")
+
+            fila_hum = tk.Frame(tab2, bg=COLOR_BG)
+            fila_hum.pack(fill="x", padx=8, pady=(5, 0))
+            tk.Label(fila_hum, text="Humedad:", font=FONT_NORMAL, bg=COLOR_BG,
+                    width=20, anchor="w").pack(side="left")
+            tk.Label(fila_hum, text=f"{ing.humedad_porcentaje * 100.0:.2f}%",
+                    font=FONT_NORMAL, bg=COLOR_BG, anchor="w").pack(side="left")
+
+            lf2 = tk.LabelFrame(tab2, text=" Tabla Nutricional Base (por 100 g) ",
                                bg=COLOR_BG, font=FONT_NORMAL, fg=COLOR_TEXTO)
             lf2.pack(fill="x", padx=5, pady=5)
             tree_nut = ttk.Treeview(lf2, columns=("nut", "val"), show="headings",
@@ -981,18 +1810,18 @@ class AppNutricion(tk.Tk):
                     ETIQUETAS_NUTRIENTES.get(key, key),
                     redondear_minsal(getattr(ing, key, 0.0))))
 
-            # ── Pestaña 2: Micronutrientes declarados ──
-            tab2_outer, tab2, _ = self._crear_scroll_frame(notebook)
-            notebook.add(tab2_outer, text="Micronutrientes")
+            # ── Pestaña 3: Micronutrientes declarados ──
+            tab3_outer, tab3, _ = self._crear_scroll_frame(notebook)
+            notebook.add(tab3_outer, text="Micronutrientes")
             declarados = sorted(
                 (im for im in ing.micronutrientes if im.cantidad_100g > 0),
                 key=lambda im: im.micronutriente.nombre)
             if not declarados:
-                tk.Label(tab2, text="— No hay micronutrientes declarados —",
+                tk.Label(tab3, text="— No hay micronutrientes declarados —",
                         font=FONT_NORMAL, bg=COLOR_BG, fg="#757575").pack(
                             anchor="w", padx=8, pady=10)
             else:
-                tree_mic = ttk.Treeview(tab2, columns=("nombre", "cant", "unidad", "ddr"),
+                tree_mic = ttk.Treeview(tab3, columns=("nombre", "cant", "unidad", "ddr"),
                                         show="headings", height=len(declarados))
                 tree_mic.heading("nombre", text="Micronutriente")
                 tree_mic.heading("cant", text="Por 100 g")
@@ -1010,11 +1839,11 @@ class AppNutricion(tk.Tk):
                         micro.nombre, redondear_minsal(im.cantidad_100g),
                         micro.unidad, f"{pct_ddr:.1f}%"))
 
-            # ── Pestaña 3: Alérgenos, Aditivos y Requerimientos ──
-            tab3_outer, tab3, _ = self._crear_scroll_frame(notebook)
-            notebook.add(tab3_outer, text="Alérgenos, Aditivos y Requerimientos")
+            # ── Pestaña 4: Alérgenos, Aditivos y Requerimientos ──
+            tab4_outer, tab4, _ = self._crear_scroll_frame(notebook)
+            notebook.add(tab4_outer, text="Alérgenos, Aditivos y Requerimientos")
 
-            lf3 = tk.LabelFrame(tab3,
+            lf3 = tk.LabelFrame(tab4,
                                 text=" Alérgenos, Colorantes, Edulcorantes y Polialcoholes ",
                                 bg=COLOR_BG, font=FONT_NORMAL, fg=COLOR_TEXTO)
             lf3.pack(fill="x", padx=5, pady=5)
@@ -1037,12 +1866,8 @@ class AppNutricion(tk.Tk):
             if ing.cafeina_taurina:
                 tk.Label(lf3, text="• Cafeína añadida / Taurina", font=FONT_NORMAL,
                         bg=COLOR_BG, fg="#B71C1C").pack(anchor="w", padx=8, pady=(4, 0))
-            if ing.trazas:
-                tk.Label(lf3, text=f"⚠️ Trazas: {ing.trazas}", font=FONT_NORMAL,
-                        bg=COLOR_BG, fg="#555555", wraplength=640,
-                        justify="left").pack(anchor="w", padx=8, pady=(6, 4))
 
-            lf4 = tk.LabelFrame(tab3, text=" Requerimientos Alimentarios ", bg=COLOR_BG,
+            lf4 = tk.LabelFrame(tab4, text=" Requerimientos Alimentarios ", bg=COLOR_BG,
                                font=FONT_NORMAL, fg=COLOR_TEXTO)
             lf4.pack(fill="x", padx=5, pady=5)
             cumplidos = [etq for campo, etq in REQUERIMIENTOS.items()
@@ -1064,26 +1889,38 @@ class AppNutricion(tk.Tk):
                         font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#9E9E9E").pack(
                             anchor="w", padx=8, pady=(2, 8))
 
-    def mostrar_detalle_producto(self, prod_id):
+    def mostrar_detalle_producto(self, prod_id, volver_a=None):
+        """
+        `volver_a`: a dónde vuelve el botón "← Volver" — por defecto el
+        explorador, pero quien abre esta ficha desde un menú contextual (ej.
+        clic derecho sobre un componente mientras se edita una receta) puede
+        pasar un callback que reabra esa pantalla exacta en vez de perderla.
+        """
+        volver = volver_a or self.mostrar_menu_principal
         self.limpiar_pantalla()
         with Session(engine) as s:
             p = s.get(Producto, prod_id, options=self._selectinload_completo())
             if p is None:
                 messagebox.showerror("Error", "Producto no encontrado.")
-                self.mostrar_menu_principal()
+                volver()
                 return
 
             self._cabecera(
-                p.nombre, self.mostrar_menu_principal,
+                p.nombre, volver,
                 [("📊 Ver Tabla Nutricional", lambda: self._ver_tabla_prod(p.id),
                   {"color_bg": COLOR_ACENTO, "color_fg": "white", "ancho": 22}),
                  ("✏️ Editar Producto", lambda: self.mostrar_formulario_producto("editar", p.id),
                   {"ancho": 16})])
 
+            fila_badges = tk.Frame(self.container, bg=COLOR_BG)
+            fila_badges.pack(anchor="w", padx=15)
             badge_txt = ("✅ Vendible (Producto Terminado)" if p.es_vendible
                         else "🔧 Uso Interno / Preparación")
-            tk.Label(self.container, text=badge_txt, font=FONT_BOLD, bg=COLOR_BG,
-                    fg="#43A047" if p.es_vendible else "#EF6C00").pack(anchor="w", padx=15)
+            tk.Label(fila_badges, text=badge_txt, font=FONT_BOLD, bg=COLOR_BG,
+                    fg="#43A047" if p.es_vendible else "#EF6C00").pack(side="left")
+            tk.Label(fila_badges,
+                    text=f"  📁 {p.categoria.nombre if p.categoria else 'Sin categoría'}",
+                    font=FONT_BOLD, bg=COLOR_BG, fg=COLOR_ACENTO).pack(side="left")
             if p.descripcion:
                 tk.Label(self.container, text=p.descripcion, font=FONT_PEQUEÑA, bg=COLOR_BG,
                         fg="#757575", wraplength=640,
@@ -1098,14 +1935,17 @@ class AppNutricion(tk.Tk):
             lf = tk.LabelFrame(cuerpo, text=" Información General ", bg=COLOR_BG,
                                font=FONT_NORMAL, fg=COLOR_TEXTO)
             lf.pack(fill="x", padx=5, pady=5)
-            vida_util = p.semanas_caducidad_efectiva()
+            unidad = self._config_global()["unidad_vida_util"]
+            vida_util = p.vida_util_dias_efectiva()
             info = [
                 ("Tipo de alimento",   TIPOS_ALIMENTO.get(p.tipo_alimento, p.tipo_alimento)),
                 ("Crítico",            "Sí" if p.critico else "No"),
                 ("Humedad final",      f"{p.humedad_final * 100:.2f}%"),
                 ("Porción",            f"{p.porcion_g:g} g"),
                 ("Gramaje empaque",    f"{p.gramaje_g:g} g"),
-                ("Vida útil efectiva", f"{vida_util} semanas" if vida_util is not None else "—"),
+                ("Vida útil efectiva",
+                 f"{self._dias_a_texto(vida_util, unidad)} {UNIDAD_ETIQUETA.get(unidad, 'Días').lower()}"
+                 if vida_util is not None else "—"),
             ]
             for etiqueta, valor in info:
                 fila = tk.Frame(lf, bg=COLOR_BG)
@@ -1118,14 +1958,15 @@ class AppNutricion(tk.Tk):
             lf2 = tk.LabelFrame(cuerpo, text=" Receta Directa (un nivel) ", bg=COLOR_BG,
                                font=FONT_NORMAL, fg=COLOR_TEXTO)
             lf2.pack(fill="x", padx=5, pady=5)
-            filas_r = sorted(
-                [("Ingrediente", r.ingrediente.nombre, r.proporcion * 100.0)
-                 for r in p.receta_ingredientes]
-                + [("Producto", c.hijo.nombre, c.proporcion * 100.0)
-                   for c in p.receta_productos],
-                key=lambda t: -t[2])
+            comps = ([{"tipo": "ingrediente", "id": r.ingrediente_id,
+                       "nombre": r.ingrediente.nombre, "pct": r.proporcion * 100.0}
+                      for r in p.receta_ingredientes]
+                     + [{"tipo": "producto", "id": c.hijo_id,
+                         "nombre": c.hijo.nombre, "pct": c.proporcion * 100.0}
+                        for c in p.receta_productos])
+            orden_r = sorted(range(len(comps)), key=lambda i: -comps[i]["pct"])
             tree_r = ttk.Treeview(lf2, columns=("tipo", "nombre", "pct"), show="headings",
-                                  height=max(len(filas_r), 1))
+                                  height=max(len(comps), 1))
             tree_r.heading("tipo", text="Tipo")
             tree_r.heading("nombre", text="Componente")
             tree_r.heading("pct", text="%")
@@ -1133,20 +1974,30 @@ class AppNutricion(tk.Tk):
             tree_r.column("nombre", width=330)
             tree_r.column("pct", width=90, anchor="center")
             tree_r.pack(fill="x", padx=8, pady=8)
-            if not filas_r:
+            if not comps:
                 tree_r.insert("", "end", values=("—", "Sin componentes", ""))
-            for tipo, nombre, pct in filas_r:
-                tree_r.insert("", "end", values=(tipo, nombre, f"{pct:.3f}"))
+            for i in orden_r:
+                c = comps[i]
+                tipo_label = "Ingrediente" if c["tipo"] == "ingrediente" else "Producto"
+                tree_r.insert("", "end", iid=f"r{i}",
+                             values=(tipo_label, c["nombre"], f"{c['pct']:.3f}"))
+
+            def _preparar_volver_detalle():
+                return lambda: self.mostrar_detalle_producto(prod_id, volver_a=volver_a)
+
+            def _permutar_factory_detalle(tipo, comp_id, ruta):
+                ruta_real = ruta or (f"{tipo}:{comp_id}",)
+                return lambda: self._detalle_permutar_componente(prod_id, ruta_real)
+
+            self._bind_menu_contextual_treeview(
+                tree_r, lambda iid: (comps[int(iid[1:])]["tipo"], comps[int(iid[1:])]["id"])
+                       if iid.startswith("r") else None,
+                preparar_volver=_preparar_volver_detalle,
+                permutar_factory=_permutar_factory_detalle)
 
             lf_m = tk.LabelFrame(cuerpo, text=" Aporte Nutricional por Componente ",
                                  bg=COLOR_BG, font=FONT_NORMAL, fg=COLOR_TEXTO)
             lf_m.pack(fill="x", padx=5, pady=5)
-            comps = ([{"tipo": "ingrediente", "id": r.ingrediente_id,
-                       "nombre": r.ingrediente.nombre, "pct": r.proporcion * 100.0}
-                      for r in p.receta_ingredientes]
-                     + [{"tipo": "producto", "id": c.hijo_id,
-                         "nombre": c.hijo.nombre, "pct": c.proporcion * 100.0}
-                        for c in p.receta_productos])
             humedad_final_p = p.humedad_final
             # Drill-down: qué columnas-Producto están expandidas en ESTA vista,
             # solo mientras dure (se reconstruye si se vuelve a abrir el detalle).
@@ -1168,7 +2019,19 @@ class AppNutricion(tk.Tk):
                     expandidos_detalle.add(ruta)
                 _redibujar_matriz_detalle()
 
-            matriz_w = MatrizNutricional(lf_m, on_toggle=_toggle_matriz_detalle)
+            matriz_w = MatrizNutricional(
+                lf_m, on_toggle=_toggle_matriz_detalle,
+                on_menu_contextual=lambda ruta, event: self._menu_contextual_desde_ruta(
+                    ruta, event, preparar_volver=_preparar_volver_detalle,
+                    permutar_factory=_permutar_factory_detalle),
+                on_menu_contextual_celda=lambda ruta, clave, total, pct, nombre, event:
+                    self._menu_contextual_desde_celda(
+                        ruta, clave, total, pct, nombre, event,
+                        preparar_volver=_preparar_volver_detalle,
+                        permutar_factory=_permutar_factory_detalle,
+                        accion_solver=lambda r, c, t, p, n, e: self._detalle_solver_desde_celda(
+                            prod_id, r, c, t, p, n, comps, humedad_final_p,
+                            expandidos_detalle, e)))
             matriz_w.pack(fill="x", padx=8, pady=8)
             _redibujar_matriz_detalle()
 
@@ -1177,6 +2040,8 @@ class AppNutricion(tk.Tk):
         self._critico_var = tk.BooleanVar(value=False)
         self._cafeina_var = tk.BooleanVar(value=False)
         self._azucar_anadido_var = tk.BooleanVar(value=False)
+        self._categoria_var = tk.StringVar(value=SIN_CATEGORIA)
+        self._unidad_vida_util = self._config_global()["unidad_vida_util"]
         titulos = {
             "crear_nuevo":           "Nuevo Ingrediente",
             "crear_desde_existente": "Clonar Ingrediente",
@@ -1203,15 +2068,15 @@ class AppNutricion(tk.Tk):
 
         self._separador(self.container)
 
-        # 3 pestañas — ttk.Notebook crea los tres frames de una sola vez y
-        # solo cambia cuál se muestra, así que el estado de las otras dos no
-        # se pierde al navegar entre ellas (no hay que guardarlo a mano).
+        # 4 pestañas — ttk.Notebook crea los cuatro frames de una sola vez y
+        # solo cambia cuál se muestra, así que el estado de las otras no se
+        # pierde al navegar entre ellas (no hay que guardarlo a mano).
         notebook = ttk.Notebook(self.container)
         notebook.pack(fill="both", expand=True, padx=20, pady=(0, 10))
 
-        # ── Pestaña 1: General y Macronutrientes ──
+        # ── Pestaña 1: General y Trazabilidad ──
         tab1_outer, tab1, _ = self._crear_scroll_frame(notebook)
-        notebook.add(tab1_outer, text="General y Macronutrientes")
+        notebook.add(tab1_outer, text="General y Trazabilidad")
 
         row_crit = tk.Frame(tab1, bg=COLOR_BG)
         row_crit.pack(fill="x", pady=6, padx=4)
@@ -1222,7 +2087,22 @@ class AppNutricion(tk.Tk):
         tk.Label(row_crit, text="(ingrediente aporta azúcar/sodio/grasa añadida)",
                  font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575").pack(side="left", padx=8)
 
-        for key, (label_text, _) in self.campos_formulario.items():
+        row_cat = tk.Frame(tab1, bg=COLOR_BG)
+        row_cat.pack(fill="x", pady=(0, 6), padx=4)
+        tk.Label(row_cat, text="Categoría:", font=FONT_NORMAL, bg=COLOR_BG,
+                 width=26, anchor="w").pack(side="left")
+        self.mapa_categorias = self._mapa_categorias()
+        self._combo_categoria = ttk.Combobox(
+            row_cat, textvariable=self._categoria_var, values=list(self.mapa_categorias),
+            state="readonly", font=FONT_NORMAL)
+        self._combo_categoria.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self._boton(row_cat, "+", lambda: self._refrescar_combo_categoria(
+                    self._combo_categoria, self._categoria_var, self.mapa_categorias),
+                   ancho=3).pack(side="left")
+
+        # Identificación y costeo: nombre, fabricante, costo por kg.
+        for key in ("nombre", "fabricante", "costo_kg"):
+            label_text, _ = self.campos_formulario[key]
             row = tk.Frame(tab1, bg=COLOR_BG)
             row.pack(fill="x", pady=3, padx=4)
             tk.Label(row, text=label_text, font=FONT_NORMAL, bg=COLOR_BG,
@@ -1230,16 +2110,6 @@ class AppNutricion(tk.Tk):
             entry = tk.Entry(row, font=FONT_NORMAL, relief="solid", bd=1)
             entry.pack(side="right", expand=True, fill="x")
             self.entries[key] = entry
-            if key == "azucares_totales_g":
-                row_az = tk.Frame(tab1, bg=COLOR_BG)
-                row_az.pack(fill="x", pady=(0, 3), padx=4)
-                tk.Checkbutton(row_az,
-                               text="      Es azúcar añadido (endulzante agregado a la "
-                                    "mezcla, no intrínseco de fruta/jugo natural)",
-                               variable=self._azucar_anadido_var,
-                               font=FONT_PEQUEÑA, bg=COLOR_BG, fg=COLOR_TEXTO,
-                               selectcolor="#FFFFFF", activebackground=COLOR_BG
-                               ).pack(anchor="w")
 
         # Trazabilidad: fecha de ingreso de la ficha, PDF y vida útil
         self._separador(tab1)
@@ -1263,20 +2133,45 @@ class AppNutricion(tk.Tk):
 
         row_mc = tk.Frame(tab1, bg=COLOR_BG)
         row_mc.pack(fill="x", pady=3, padx=4)
-        tk.Label(row_mc, text="Vida útil (semanas):", font=FONT_NORMAL,
-                 bg=COLOR_BG, width=26, anchor="w").pack(side="left")
-        self._e_meses_cad = tk.Entry(row_mc, font=FONT_NORMAL, relief="solid", bd=1)
-        self._e_meses_cad.pack(side="right", expand=True, fill="x")
+        tk.Label(row_mc, text=self._etiqueta_vida_util(self._unidad_vida_util) + ":",
+                 font=FONT_NORMAL, bg=COLOR_BG, width=26, anchor="w").pack(side="left")
+        self._e_vida_util = tk.Entry(row_mc, font=FONT_NORMAL, relief="solid", bd=1)
+        self._e_vida_util.pack(side="right", expand=True, fill="x")
 
-        # ── Pestaña 2: Micronutrientes (vitaminas y minerales) ──
+        # ── Pestaña 2: Macronutrientes (por 100 g) ──
         tab2_outer, tab2, _ = self._crear_scroll_frame(notebook)
-        notebook.add(tab2_outer, text="Micronutrientes")
-        self._construir_seccion_micronutrientes(tab2)
+        notebook.add(tab2_outer, text="Macronutrientes")
 
-        # ── Pestaña 3: Alérgenos, Aditivos y Requerimientos ──
+        for key, (label_text, _) in self.campos_formulario.items():
+            if key in ("nombre", "fabricante", "costo_kg"):
+                continue
+            row = tk.Frame(tab2, bg=COLOR_BG)
+            row.pack(fill="x", pady=3, padx=4)
+            tk.Label(row, text=label_text, font=FONT_NORMAL, bg=COLOR_BG,
+                     fg=COLOR_TEXTO, width=26, anchor="w").pack(side="left")
+            entry = tk.Entry(row, font=FONT_NORMAL, relief="solid", bd=1)
+            entry.pack(side="right", expand=True, fill="x")
+            self.entries[key] = entry
+            if key == "azucares_totales_g":
+                row_az = tk.Frame(tab2, bg=COLOR_BG)
+                row_az.pack(fill="x", pady=(0, 3), padx=4)
+                tk.Checkbutton(row_az,
+                               text="      Es azúcar añadido (endulzante agregado a la "
+                                    "mezcla, no intrínseco de fruta/jugo natural)",
+                               variable=self._azucar_anadido_var,
+                               font=FONT_PEQUEÑA, bg=COLOR_BG, fg=COLOR_TEXTO,
+                               selectcolor="#FFFFFF", activebackground=COLOR_BG
+                               ).pack(anchor="w")
+
+        # ── Pestaña 3: Micronutrientes (vitaminas y minerales) ──
         tab3_outer, tab3, _ = self._crear_scroll_frame(notebook)
-        notebook.add(tab3_outer, text="Alérgenos, Aditivos y Requerimientos")
-        self._construir_seccion_etiquetado(tab3)
+        notebook.add(tab3_outer, text="Micronutrientes")
+        self._construir_seccion_micronutrientes(tab3)
+
+        # ── Pestaña 4: Alérgenos, Aditivos y Requerimientos ──
+        tab4_outer, tab4, _ = self._crear_scroll_frame(notebook)
+        notebook.add(tab4_outer, text="Alérgenos, Aditivos y Requerimientos")
+        self._construir_seccion_etiquetado(tab4)
 
         # Llegó desde la vista de detalle con un ingrediente puntual (editar
         # o clonar desde él): precarga sus datos sin obligar a buscarlo de
@@ -1287,11 +2182,13 @@ class AppNutricion(tk.Tk):
                 self.combo_busqueda.set(id_unico)
             self.cargar_datos_en_formulario(ing_id=ing_id)
 
-    def _grid_declarables(self, parent, tipo, color=None):
-        """Grilla de checkboxes para una categoría del catálogo DECLARABLES."""
+    def _grid_declarables(self, parent, tipo, color=None, excluir: frozenset = frozenset()):
+        """Grilla de checkboxes para una categoría del catálogo DECLARABLES.
+        `excluir`: códigos que ya se dibujaron aparte (ej. la familia de
+        Gluten, con su propia jerarquía — ver _grid_alergenos)."""
         grid = tk.Frame(parent, bg=COLOR_BG)
         grid.pack(fill="x", padx=4, pady=(0, 6))
-        items = [(c, n) for c, (n, t) in DECLARABLES.items() if t == tipo]
+        items = [(c, n) for c, (n, t) in DECLARABLES.items() if t == tipo and c not in excluir]
         for i, (codigo, nombre) in enumerate(items):
             var = tk.BooleanVar(value=False)
             self._declarable_vars[codigo] = var
@@ -1310,19 +2207,61 @@ class AppNutricion(tk.Tk):
                            anchor="w").grid(row=i // 2, column=i % 2,
                                             sticky="w", padx=4)
 
+    def _grid_alergenos(self, parent):
+        """
+        Gluten es el alérgeno principal con sub-opciones (origen del
+        cereal): marcar cualquier cereal marca Gluten automáticamente;
+        desmarcar Gluten con algún cereal activo los desmarca a todos — no
+        se puede dejar un cereal sin su padre. El resto de alérgenos
+        oficiales quedan en la grilla plana de siempre, debajo.
+        """
+        var_gluten = tk.BooleanVar(value=False)
+        self._declarable_vars[CODIGO_GLUTEN_PADRE] = var_gluten
+        vars_cereales = {c: tk.BooleanVar(value=False) for c in DECLARABLES if c in CODIGOS_GLUTEN}
+        for codigo, var in vars_cereales.items():
+            self._declarable_vars[codigo] = var
+
+        def _cereal_cambiado():
+            if any(v.get() for v in vars_cereales.values()):
+                var_gluten.set(True)
+
+        def _gluten_cambiado():
+            if not var_gluten.get():
+                for v in vars_cereales.values():
+                    v.set(False)
+
+        tk.Checkbutton(parent, text="  Gluten", variable=var_gluten,
+                       font=FONT_NORMAL, bg=COLOR_BG, fg=COLOR_TEXTO,
+                       selectcolor="#FFFFFF", activebackground=COLOR_BG,
+                       command=_gluten_cambiado, anchor="w").pack(anchor="w", padx=4)
+
+        grid_cereales = tk.Frame(parent, bg=COLOR_BG)
+        grid_cereales.pack(fill="x", padx=4, pady=(0, 4))
+        for i, codigo in enumerate(vars_cereales):
+            nombre = DECLARABLES[codigo][0]
+            tk.Checkbutton(grid_cereales, text=f"      ↳ {nombre}", variable=vars_cereales[codigo],
+                           font=FONT_NORMAL, bg=COLOR_BG, fg=COLOR_TEXTO,
+                           selectcolor="#FFFFFF", activebackground=COLOR_BG,
+                           command=_cereal_cambiado, anchor="w"
+                           ).grid(row=i // 2, column=i % 2, sticky="w", padx=4)
+
+        self._grid_declarables(parent, TIPO_ALERGENO, excluir=CODIGOS_GLUTEN_FAMILIA)
+
     def _construir_seccion_etiquetado(self, frame_form):
         """
         Catálogos oficiales RSA (D.S. 977/1996) y Res. Ex. 427/2010 que el
         producto final hereda del árbol: alérgenos, colorantes destacados,
-        edulcorantes no nutritivos y polialcoholes (unión), cafeína/taurina y
-        trazas (propagación), requerimientos alimentarios (intersección).
+        edulcorantes no nutritivos y polialcoholes (unión), cafeína/taurina
+        (propagación), requerimientos alimentarios (intersección). Las
+        trazas de contaminación cruzada ya no se declaran por ingrediente
+        aquí — se gestionarán desde la Configuración Global de Fábrica.
         """
         tk.Label(frame_form, text="A. Alérgenos Oficiales (Res. Ex. 427/2010, Art. 107 h)",
                  font=FONT_BOLD, bg=COLOR_BG).pack(anchor="w", padx=4)
         tk.Label(frame_form,
                  text="Marcar solo lo que la ficha técnica declara como presente.",
                  font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575").pack(anchor="w", padx=4, pady=(0, 2))
-        self._grid_declarables(frame_form, TIPO_ALERGENO)
+        self._grid_alergenos(frame_form)
 
         tk.Label(frame_form, text="B. Colorantes de Rotulación Destacada (Art. 136)",
                  font=FONT_BOLD, bg=COLOR_BG).pack(anchor="w", padx=4, pady=(4, 0))
@@ -1346,22 +2285,13 @@ class AppNutricion(tk.Tk):
                  font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575").pack(anchor="w", padx=4, pady=(0, 2))
         self._grid_declarables(frame_form, TIPO_POLIALCOHOL, color="#EF6C00")
 
-        tk.Label(frame_form, text="E. Otros Compuestos con Advertencia y Trazas",
+        tk.Label(frame_form, text="E. Otros Compuestos con Advertencia",
                  font=FONT_BOLD, bg=COLOR_BG).pack(anchor="w", padx=4, pady=(4, 0))
         tk.Checkbutton(frame_form, text="  Cafeína añadida / Taurina (bebidas energéticas)",
                        variable=self._cafeina_var,
                        font=FONT_NORMAL, bg=COLOR_BG, fg=COLOR_TEXTO,
                        selectcolor="#FFFFFF", activebackground=COLOR_BG,
                        anchor="w").pack(anchor="w", padx=4, pady=(2, 4))
-
-        row_tz = tk.Frame(frame_form, bg=COLOR_BG)
-        row_tz.pack(fill="x", pady=(0, 3), padx=4)
-        tk.Label(row_tz, text="Trazas / contaminación:", font=FONT_NORMAL,
-                 bg=COLOR_BG, width=26, anchor="w").pack(side="left")
-        self._e_trazas = tk.Entry(row_tz, font=FONT_NORMAL, relief="solid", bd=1)
-        self._e_trazas.pack(side="right", expand=True, fill="x")
-        tk.Label(frame_form, text='Frase tal como se imprimirá. Ej: "Puede contener maní."',
-                 font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#757575").pack(anchor="w", padx=4)
 
         tk.Label(frame_form, text="Requerimientos alimentarios",
                  font=FONT_BOLD, bg=COLOR_BG).pack(anchor="w", padx=4, pady=(10, 0))
@@ -1433,11 +2363,49 @@ class AppNutricion(tk.Tk):
             self._e_pdf_path.delete(0, tk.END)
             self._e_pdf_path.insert(0, path)
             if not self._e_fecha_ingreso.get().strip():
-                import os
                 from datetime import date
                 st = os.stat(path)
                 ts = getattr(st, "st_birthtime", st.st_mtime)
                 self._e_fecha_ingreso.insert(0, str(date.fromtimestamp(ts)))
+
+    def _construir_enlace_pdf(self, parent, ruta: str | None):
+        """
+        Nombre del PDF de la ficha técnica como enlace clicable (abre con
+        el visor del sistema al hacer clic); si no hay ficha cargada,
+        un texto neutro en vez de un enlace roto.
+        """
+        if not ruta:
+            tk.Label(parent, text="Sin ficha técnica adjunta", font=FONT_NORMAL,
+                    bg=COLOR_BG, fg="#757575", anchor="w").pack(side="left")
+            return
+        fuente_subrayada = (FONT_NORMAL[0], FONT_NORMAL[1], "underline")
+        lbl = tk.Label(parent, text=f"📄 {os.path.basename(ruta)}", font=fuente_subrayada,
+                      bg=COLOR_BG, fg=COLOR_ACENTO, cursor="hand2", anchor="w")
+        lbl.pack(side="left")
+        lbl.bind("<Button-1>", lambda _e: self._abrir_pdf(ruta))
+
+    def _abrir_pdf(self, ruta: str):
+        """
+        Abre `ruta` con el visor de PDF predeterminado del sistema
+        (os.startfile en Windows, open en macOS, xdg-open en Linux).
+        Verifica que el archivo exista antes de intentarlo — una ficha
+        movida o borrada avisa en vez de lanzar una excepción sin control.
+        """
+        if not os.path.isfile(ruta):
+            messagebox.showwarning(
+                "Archivo no encontrado",
+                f"No se encontró el archivo de la ficha técnica en:\n{ruta}\n\n"
+                "Puede que se haya movido, renombrado o eliminado.")
+            return
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(ruta)
+            elif sys.platform == "darwin":
+                subprocess.run(["open", ruta], check=True)
+            else:
+                subprocess.run(["xdg-open", ruta], check=True)
+        except Exception as exc:
+            messagebox.showerror("No se pudo abrir el archivo", str(exc))
 
     def cargar_datos_en_formulario(self, event=None, ing_id=None):
         if ing_id is None:
@@ -1452,6 +2420,7 @@ class AppNutricion(tk.Tk):
                 return
             self._critico_var.set(ing.critico)
             self._azucar_anadido_var.set(bool(ing.es_azucar_anadido))
+            self._categoria_var.set(ing.categoria.nombre if ing.categoria else SIN_CATEGORIA)
             for key, entry in self.entries.items():
                 valor = getattr(ing, key)
                 if key in self._campos_en_fraccion:
@@ -1465,9 +2434,9 @@ class AppNutricion(tk.Tk):
             self._e_pdf_path.delete(0, tk.END)
             if ing.ruta_pdf_ficha:
                 self._e_pdf_path.insert(0, ing.ruta_pdf_ficha)
-            self._e_meses_cad.delete(0, tk.END)
-            if ing.semanas_caducidad is not None:
-                self._e_meses_cad.insert(0, str(ing.semanas_caducidad))
+            self._e_vida_util.delete(0, tk.END)
+            self._e_vida_util.insert(
+                0, self._dias_a_texto(ing.vida_util_dias, self._unidad_vida_util))
             # Etiquetado
             codigos_decl = set(ing.declarables or [])
             for codigo, var in self._declarable_vars.items():
@@ -1475,9 +2444,6 @@ class AppNutricion(tk.Tk):
             self._cafeina_var.set(bool(ing.cafeina_taurina))
             for campo, var in self._req_vars.items():
                 var.set(bool(getattr(ing, campo, False)))
-            self._e_trazas.delete(0, tk.END)
-            if ing.trazas:
-                self._e_trazas.insert(0, ing.trazas)
             # Micronutrientes nativos: queda en blanco lo que el ingrediente no declara
             declarados = {im.micronutriente_id: im.cantidad_100g
                           for im in ing.micronutrientes}
@@ -1546,6 +2512,7 @@ class AppNutricion(tk.Tk):
                 datos[key] = valor
             datos["critico"] = self._critico_var.get()
             datos["es_azucar_anadido"] = self._azucar_anadido_var.get()
+            datos["categoria_id"] = self.mapa_categorias.get(self._categoria_var.get())
 
             # Trazabilidad
             fv_str = self._e_fecha_ingreso.get().strip()
@@ -1557,15 +2524,15 @@ class AppNutricion(tk.Tk):
             pdf_str = self._e_pdf_path.get().strip()
             if pdf_str:
                 datos["ruta_pdf_ficha"] = pdf_str
-            mc_str = self._e_meses_cad.get().strip()
-            datos["semanas_caducidad"] = None
-            if mc_str:
-                datos["semanas_caducidad"] = int(mc_str)
+            datos["vida_util_dias"] = self._texto_a_dias(
+                self._e_vida_util.get(), self._unidad_vida_util)
 
             # Etiquetado (lista nueva: la columna JSON no detecta mutaciones)
             datos["declarables"] = [c for c, v in self._declarable_vars.items() if v.get()]
             datos["cafeina_taurina"] = self._cafeina_var.get()
-            datos["trazas"] = self._e_trazas.get().strip() or None
+            # "trazas" ya no se edita desde aquí (ver Configuración Global de
+            # Fábrica); al no incluirse en `datos`, un ingrediente existente
+            # conserva el valor que ya tenía y uno nuevo nace sin trazas.
             for campo, var in self._req_vars.items():
                 datos[campo] = var.get()
 
@@ -1621,10 +2588,22 @@ class AppNutricion(tk.Tk):
         # exploraron) — solo esas se re-guardan y disparan el aviso de
         # "receta compartida" al presionar Guardar.
         self._prod_recetas_anidadas_editadas: set[int] = set()
+        # Historial Deshacer/Rehacer de la receta (composición, recetas
+        # anidadas y expansión/colapso de columnas) — en memoria, se pierde
+        # al salir del formulario, igual que el resto del borrador.
+        self._prod_undo_stack: list[dict] = []
+        self._prod_redo_stack: list[dict] = []
         self._critico_var = tk.BooleanVar(value=False)
         self._vendible_var = tk.BooleanVar(value=True)
         self._tipo_alimento_var = tk.StringVar(value="adulto")
         self._tipo_alimento_anterior = "adulto"
+        self.mapa_categorias: dict[str, int | None] = {}
+        self._prod_categoria_var = tk.StringVar(value=SIN_CATEGORIA)
+        self._unidad_vida_util = self._config_global()["unidad_vida_util"]
+        # Para que "Permutar componente" sepa si la raíz ya existe en la
+        # base (editar) o todavía no (crear, sin id — no puede haber ciclo
+        # contra algo que no existe aún).
+        self._prod_id_actual = prod_id
 
         titulo = "Nuevo Producto" if modo == 'crear' else "Editar Producto"
 
@@ -1646,6 +2625,21 @@ class AppNutricion(tk.Tk):
                 self._construir_selector_version(
                     self.container, s, p_actual,
                     lambda nid: self.mostrar_formulario_producto("editar", nid))
+
+        fila_hist = tk.Frame(self.container, bg=COLOR_BG)
+        fila_hist.pack(fill="x", padx=15, pady=(0, 4))
+        self._prod_btn_deshacer = self._boton(
+            fila_hist, "↶ Deshacer (Ctrl+Z)", self._prod_deshacer, ancho=20)
+        self._prod_btn_deshacer.pack(side="left")
+        self._prod_btn_rehacer = self._boton(
+            fila_hist, "↷ Rehacer (Ctrl+Y)", self._prod_rehacer, ancho=20)
+        self._prod_btn_rehacer.pack(side="left", padx=(6, 0))
+        self._prod_refrescar_botones_historial()
+        for tecla in ("<Control-z>", "<Control-Z>", "<Command-z>"):
+            self.bind(tecla, self._prod_atajo_deshacer)
+        for tecla in ("<Control-y>", "<Control-Y>", "<Control-Shift-Z>", "<Command-Shift-Z>"):
+            self.bind(tecla, self._prod_atajo_rehacer)
+
         self._separador(self.container)
 
         outer, frame_form, _ = self._crear_scroll_frame(self.container)
@@ -1666,10 +2660,12 @@ class AppNutricion(tk.Tk):
             ("porcion_g",     "Porción (g, ej: 25):"),
             ("gramaje_g",     "Gramaje empaque (g, ej: 200):"),
         ])
-        campos.append(("semanas_caducidad_override",
-                       "Vida útil manual (semanas, opcional):"))
-        # Trazas del proceso/línea de este nodo; suben hasta el producto final
-        campos.append(("trazas", "Trazas de la línea (opcional):"))
+        campos.append((
+            "vida_util_dias_override",
+            self._etiqueta_vida_util(self._unidad_vida_util, manual=True) + ":"))
+        # Las trazas de contaminación cruzada ya no se declaran por producto
+        # individual — dependen de las líneas compartidas de la planta
+        # completa. Se configuran una sola vez en Configuración Global.
 
         defaults = {"porcion_g": "25", "gramaje_g": "200"}
         for key, label in campos:
@@ -1716,6 +2712,19 @@ class AppNutricion(tk.Tk):
                            command=self._prod_tipo_alimento_cambiado
                            ).pack(side="left", padx=(0, 10))
 
+        row_cat = tk.Frame(lf1, bg=COLOR_BG)
+        row_cat.pack(fill="x", padx=8, pady=3)
+        tk.Label(row_cat, text="Categoría:", font=FONT_NORMAL, bg=COLOR_BG,
+                 width=28, anchor="w").pack(side="left")
+        self.mapa_categorias = self._mapa_categorias()
+        self._prod_combo_categoria = ttk.Combobox(
+            row_cat, textvariable=self._prod_categoria_var, values=list(self.mapa_categorias),
+            state="readonly", font=FONT_NORMAL, width=28)
+        self._prod_combo_categoria.pack(side="left", padx=(0, 4))
+        self._boton(row_cat, "+", lambda: self._refrescar_combo_categoria(
+                    self._prod_combo_categoria, self._prod_categoria_var, self.mapa_categorias),
+                   ancho=3).pack(side="left")
+
         # ── Sección 2: Receta unificada (Ingredientes y/o Productos) ──
         self._prod_opciones = self._opciones_componentes(
             excluir_prod_id=prod_id if modo == 'editar' else None)
@@ -1752,6 +2761,12 @@ class AppNutricion(tk.Tk):
         self._prod_tree_receta.configure(yscrollcommand=sb_r.set)
         self._prod_tree_receta.pack(side="left", fill="x", expand=True)
         sb_r.pack(side="right", fill="y")
+        self._bind_menu_contextual_treeview(
+            self._prod_tree_receta,
+            lambda iid: (self._prod_receta[int(iid)]["tipo"], self._prod_receta[int(iid)]["id"]),
+            preparar_volver=lambda: self._prod_preparar_volver_editor(modo, prod_id),
+            permutar_factory=lambda tipo, comp_id, ruta: lambda: self._prod_permutar_componente(
+                ruta or (f"{tipo}:{comp_id}",)))
 
         fc = tk.Frame(lf2, bg=COLOR_BG)
         fc.pack(fill="x", padx=8, pady=(2, 8))
@@ -1775,7 +2790,17 @@ class AppNutricion(tk.Tk):
         self._prod_matriz = MatrizNutricional(
             lf_m, on_toggle=self._prod_toggle_matriz,
             on_editar_pct=self._prod_editar_pct_matriz,
-            on_toggle_bloqueo=self._prod_toggle_bloqueo_matriz)
+            on_toggle_bloqueo=self._prod_toggle_bloqueo_matriz,
+            on_menu_contextual=lambda ruta, event: self._menu_contextual_desde_ruta(
+                ruta, event,
+                preparar_volver=lambda: self._prod_preparar_volver_editor(modo, prod_id),
+                permutar_factory=lambda tipo, comp_id, r: lambda: self._prod_permutar_componente(r)),
+            on_menu_contextual_celda=lambda ruta, clave, total, pct, nombre, event:
+                self._menu_contextual_desde_celda(
+                    ruta, clave, total, pct, nombre, event,
+                    preparar_volver=lambda: self._prod_preparar_volver_editor(modo, prod_id),
+                    permutar_factory=lambda tipo, comp_id, r: lambda: self._prod_permutar_componente(r),
+                    accion_solver=self._prod_solver_desde_celda))
         self._prod_matriz.pack(fill="x", padx=8, pady=8)
         # La humedad final entra en el cálculo de la merma: refrescar al tipear.
         self._prod_entries["humedad_final"].bind(
@@ -1922,6 +2947,133 @@ class AppNutricion(tk.Tk):
         self._prod_actualizar_total()
         self._prod_actualizar_matriz()
 
+    # ── Historial Deshacer/Rehacer de la receta ─────────────────────────────
+
+    def _prod_capturar_historial(self) -> dict:
+        """Fotografía de la composición actual (receta raíz + recetas de
+        sub-productos anidados editadas en memoria + qué columnas están
+        expandidas/bloqueadas en la matriz) — lo que hay que restaurar para
+        volver a este punto exacto."""
+        return {
+            "receta": [dict(f) for f in self._prod_receta],
+            "recetas_anidadas": {k: [dict(f) for f in v]
+                                 for k, v in self._prod_recetas_anidadas.items()},
+            "expandidos": set(self._prod_matriz_expandidos),
+            "bloqueados": set(self._prod_matriz_bloqueados),
+        }
+
+    def _prod_restaurar_historial(self, snap: dict):
+        self._prod_receta = snap["receta"]
+        self._prod_recetas_anidadas = snap["recetas_anidadas"]
+        self._prod_matriz_expandidos = snap["expandidos"]
+        self._prod_matriz_bloqueados = snap["bloqueados"]
+        self._prod_refrescar_tree_receta()   # también recalcula total + matriz
+
+    def _prod_empujar_historial(self, snap: dict):
+        """Registra `snap` (el estado ANTES del cambio que se está aplicando)
+        en undo_stack y limpia redo_stack — llamar solo una vez confirmado
+        que el cambio realmente se va a aplicar, para no acumular estados
+        duplicados por ediciones que fallaron o no modificaron nada."""
+        self._prod_undo_stack.append(snap)
+        del self._prod_undo_stack[:-30]
+        self._prod_redo_stack.clear()
+        self._prod_refrescar_botones_historial()
+
+    def _prod_registrar_historial(self):
+        """Atajo para acciones que, llegado este punto, van a mutar la
+        receta sí o sí (agregar, quitar, permutar tras confirmar)."""
+        self._prod_empujar_historial(self._prod_capturar_historial())
+
+    def _prod_refrescar_botones_historial(self):
+        self._prod_btn_deshacer.config(state="normal" if self._prod_undo_stack else "disabled")
+        self._prod_btn_rehacer.config(state="normal" if self._prod_redo_stack else "disabled")
+
+    def _prod_deshacer(self):
+        if not self._prod_undo_stack or not self._prod_tree_receta.winfo_exists():
+            return
+        self._prod_redo_stack.append(self._prod_capturar_historial())
+        self._prod_restaurar_historial(self._prod_undo_stack.pop())
+        self._prod_refrescar_botones_historial()
+
+    def _prod_rehacer(self):
+        if not self._prod_redo_stack or not self._prod_tree_receta.winfo_exists():
+            return
+        self._prod_undo_stack.append(self._prod_capturar_historial())
+        self._prod_restaurar_historial(self._prod_redo_stack.pop())
+        self._prod_refrescar_botones_historial()
+
+    def _prod_atajo_deshacer(self, event):
+        # No interferir si el usuario está escribiendo en un campo — que
+        # termine su edición (Enter/Tab/clic afuera) antes de deshacer.
+        if isinstance(self.focus_get(), (tk.Entry, tk.Text)):
+            return
+        self._prod_deshacer()
+        return "break"
+
+    def _prod_atajo_rehacer(self, event):
+        if isinstance(self.focus_get(), (tk.Entry, tk.Text)):
+            return
+        self._prod_rehacer()
+        return "break"
+
+    def _prod_snapshot_formulario(self) -> dict:
+        """
+        Fotografía de todo lo que el usuario lleva cargado en el editor de
+        receta — se toma justo antes de salir a ver la ficha de un
+        componente (menú contextual), porque reabrir el formulario con
+        mostrar_formulario_producto() reinicia todo su estado desde cero
+        (o desde la BD, en modo editar) sin esto.
+        """
+        return {
+            "entries": {k: e.get() for k, e in self._prod_entries.items()},
+            "critico": self._critico_var.get(),
+            "vendible": self._vendible_var.get(),
+            "tipo_alimento": self._tipo_alimento_var.get(),
+            "categoria": self._prod_categoria_var.get(),
+            "receta": [dict(f) for f in self._prod_receta],
+            "costos": [dict(c) for c in self._prod_costos],
+            "recetas_anidadas": {k: [dict(f) for f in v]
+                                for k, v in self._prod_recetas_anidadas.items()},
+            "recetas_anidadas_editadas": set(self._prod_recetas_anidadas_editadas),
+            "matriz_expandidos": set(self._prod_matriz_expandidos),
+            "matriz_bloqueados": set(self._prod_matriz_bloqueados),
+        }
+
+    def _prod_restaurar_formulario(self, snap: dict):
+        """Aplica una fotografía de _prod_snapshot_formulario() sobre un
+        editor recién reabierto (mismo modo/prod_id), reemplazando lo que
+        se cargó desde la BD/los valores por defecto."""
+        for k, valor in snap["entries"].items():
+            if k in self._prod_entries:
+                self._prod_entries[k].delete(0, tk.END)
+                self._prod_entries[k].insert(0, valor)
+        self._critico_var.set(snap["critico"])
+        self._vendible_var.set(snap["vendible"])
+        self._tipo_alimento_var.set(snap["tipo_alimento"])
+        self._tipo_alimento_anterior = snap["tipo_alimento"]
+        self._prod_categoria_var.set(snap["categoria"])
+        self._prod_receta = snap["receta"]
+        self._prod_costos = snap["costos"]
+        self._prod_recetas_anidadas = snap["recetas_anidadas"]
+        self._prod_recetas_anidadas_editadas = snap["recetas_anidadas_editadas"]
+        self._prod_matriz_expandidos = snap["matriz_expandidos"]
+        self._prod_matriz_bloqueados = snap["matriz_bloqueados"]
+        self._prod_refrescar_tree_receta()
+        self._prod_refrescar_tree_costos()
+
+    def _prod_preparar_volver_editor(self, modo, prod_id):
+        """
+        `preparar_volver` para el menú contextual dentro del editor de
+        receta: toma la fotografía AHORA (con el formulario todavía vivo,
+        antes de navegar a la ficha) y retorna el callback que, al volver,
+        reabre este mismo editor y la restaura.
+        """
+        snap = self._prod_snapshot_formulario()
+        def _volver():
+            self.mostrar_formulario_producto(modo, prod_id)
+            self._prod_restaurar_formulario(snap)
+        return _volver
+
     def _prod_actualizar_matriz(self):
         """Recalcula la matriz con la receta y la humedad final actuales del formulario."""
         h_str = self._prod_entries["humedad_final"].get().strip().replace(",", ".")
@@ -1998,6 +3150,230 @@ class AppNutricion(tk.Tk):
                    if c["tipo"] == tipo_hoja and c["id"] == id_hoja), None)
         return grupo, idx
 
+    def _prod_dueño_de_ruta(self, ruta) -> int | None:
+        """Id del Producto cuya receta contiene a `ruta` en el editor —
+        la raíz (self._prod_id_actual, None en modo 'crear') si tiene un
+        solo tramo, o el sub-producto padre si tiene más."""
+        if len(ruta) == 1:
+            return self._prod_id_actual
+        return int(ruta[-2].split(":")[1])
+
+    def _prod_permutar_componente(self, ruta):
+        """
+        "Permutar componente" desde el Editor: reemplaza el componente en
+        `ruta` (fila directa o dentro de un sub-producto expandido en la
+        matriz) por otro elegido en el selector, conservando su % exacto.
+        Solo en memoria, como cualquier otra edición del formulario — se
+        persiste al presionar Guardar (o Guardar como nueva versión).
+        """
+        grupo, idx = self._prod_grupo_de(ruta)
+        if grupo is None or idx is None:
+            messagebox.showerror("Error", "No se encontró el componente a reemplazar.")
+            return
+        tipo_viejo, id_viejo = grupo[idx]["tipo"], grupo[idx]["id"]
+        dueño_id = self._prod_dueño_de_ruta(ruta)
+
+        def _validar_ciclo(candidato_id):
+            if dueño_id is None:
+                return None   # el producto raíz todavía no existe en la base: no hay ciclo posible
+            with Session(engine) as s:
+                if candidato_id == dueño_id or arbol_contiene(s, candidato_id, dueño_id):
+                    return ("Ese producto ya contiene (directa o indirectamente) la receta "
+                           "que se está editando — elegirlo crearía una referencia circular.")
+            return None
+
+        seleccion = self._mostrar_selector_reemplazo(tipo_viejo, id_viejo,
+                                                     validar_ciclo=_validar_ciclo)
+        if seleccion is None:
+            return
+        nuevo_tipo, nuevo_id, nuevo_nombre = seleccion
+        self._prod_registrar_historial()
+        self._reemplazar_en_lista(grupo, tipo_viejo, id_viejo, nuevo_tipo, nuevo_id, nuevo_nombre)
+
+        if len(ruta) == 1:
+            self._prod_refrescar_tree_receta()
+        else:
+            id_padre_str = ruta[-2].split(":")[1]
+            self._prod_recetas_anidadas_editadas.add(int(id_padre_str))
+            self._prod_actualizar_matriz()
+
+    def _detalle_permutar_componente(self, prod_id_raiz, ruta):
+        """
+        "Permutar componente" desde la Vista de Detalle (fuera del editor):
+        prepara la receta reemplazada y delega el guardado (elegir receta
+        actual / nueva versión + persistir) en _detalle_persistir_grupo.
+        """
+        with Session(engine) as s:
+            dueño_id = prod_id_raiz if len(ruta) <= 1 else int(ruta[-2].split(":")[1])
+            dueño = s.get(Producto, dueño_id)
+            if dueño is None:
+                messagebox.showerror("Error", "No se encontró el producto a modificar.")
+                return
+            nombre_dueño = dueño.nombre
+            lista = ([{"tipo": "ingrediente", "id": r.ingrediente_id,
+                       "nombre": r.ingrediente.id_unico, "pct": r.proporcion * 100.0}
+                      for r in dueño.receta_ingredientes]
+                     + [{"tipo": "producto", "id": c.hijo_id,
+                         "nombre": c.hijo.nombre, "pct": c.proporcion * 100.0}
+                        for c in dueño.receta_productos])
+            tipo_viejo, id_viejo_str = ruta[-1].split(":")
+            id_viejo = int(id_viejo_str)
+
+            def _validar_ciclo(candidato_id):
+                if candidato_id == dueño_id or arbol_contiene(s, candidato_id, dueño_id):
+                    return ("Ese producto ya contiene (directa o indirectamente) esta receta "
+                           "— elegirlo crearía una referencia circular.")
+                return None
+
+            seleccion = self._mostrar_selector_reemplazo(tipo_viejo, id_viejo,
+                                                         validar_ciclo=_validar_ciclo)
+            if seleccion is None:
+                return
+            nuevo_tipo, nuevo_id, nuevo_nombre = seleccion
+            if not self._reemplazar_en_lista(lista, tipo_viejo, id_viejo,
+                                             nuevo_tipo, nuevo_id, nuevo_nombre):
+                messagebox.showerror("Error", "No se encontró el componente a reemplazar.")
+                return
+
+        self._detalle_persistir_grupo(prod_id_raiz, ruta, dueño_id, nombre_dueño, lista)
+
+    def _detalle_persistir_grupo(self, prod_id_raiz, ruta, dueño_id, nombre_dueño, grupo_nuevo):
+        """
+        Pide elegir "receta actual" (afecta a cualquier otro producto que
+        también use esta receta) o "nueva versión" (no afecta a nadie más)
+        y persiste `grupo_nuevo` (lista completa ya resuelta, formato
+        receta) como la receta de `dueño_id`. Compartido por "Permutar
+        componente" y "Solver / Buscar objetivo" desde la Vista de Detalle.
+        """
+        eleccion = self._preguntar_modo_guardado_permuta(nombre_dueño)
+        if eleccion is None:
+            return
+        with Session(engine) as s:
+            dueño = s.get(Producto, dueño_id)
+            if eleccion == "actual":
+                dueño.receta_ingredientes = []
+                dueño.receta_productos = []
+                s.flush()
+                for fila in grupo_nuevo:
+                    if fila["tipo"] == "ingrediente":
+                        s.add(RecetaIngrediente(producto_id=dueño_id, ingrediente_id=fila["id"],
+                                                proporcion=fila["pct"] / 100.0))
+                    else:
+                        s.add(RecetaProducto(padre_id=dueño_id, hijo_id=fila["id"],
+                                             proporcion=fila["pct"] / 100.0))
+                s.commit()
+                self.mostrar_detalle_producto(prod_id_raiz)
+            else:
+                nombre_temporal = f"{nombre_dueño} [clonando #{dueño_id}]"
+                nueva = clonar_version(s, dueño, nombre_temporal, receta_override=grupo_nuevo)
+                s.flush()
+                nueva.nombre = f"{nombre_dueño} — {nueva.etiqueta_version}"
+                if len(ruta) <= 1:
+                    # El dueño ES la raíz: no hay nadie que repuntear, la
+                    # nueva versión queda suelta — se navega a verla.
+                    s.commit()
+                    self.mostrar_detalle_producto(nueva.id)
+                else:
+                    # El dueño es un sub-producto anidado: repuntear la
+                    # referencia de SU propio padre al clon nuevo, para no
+                    # tocar la versión vieja (que otros productos pueden
+                    # seguir usando). Si el dueño es hijo directo de la raíz
+                    # (ruta de largo 2) ese padre es la raíz misma — no hay
+                    # un tercer tramo en la ruta para sacarlo de ahí.
+                    id_padre_de_dueño = (prod_id_raiz if len(ruta) == 2
+                                        else int(ruta[-3].split(":")[1]))
+                    rel = (s.query(RecetaProducto)
+                          .filter_by(padre_id=id_padre_de_dueño, hijo_id=dueño_id).first())
+                    if rel is not None:
+                        rel.hijo_id = nueva.id
+                    s.commit()
+                    self.mostrar_detalle_producto(prod_id_raiz)
+
+    def _detalle_solver_desde_celda(self, prod_id_raiz, ruta, clave_nutriente, valor_total,
+                                    pct_actual, nombre_componente, comps_raiz,
+                                    humedad_final_raiz, expandidos, event):
+        """
+        "Solver / Buscar objetivo" desde una celda de la matriz en la Vista
+        de Detalle (fuera del editor, sin candados): recalcula la matriz
+        fresca desde la BD, resuelve con el mismo motor de una variable que
+        el editor, y si es factible delega el guardado (elegir receta
+        actual / nueva versión) en _detalle_persistir_grupo — igual que
+        "Permutar componente".
+        """
+        nombre_nutriente = ETIQUETAS_NUTRIENTES.get(clave_nutriente, clave_nutriente).strip()
+
+        def _confirmar(valor_deseado):
+            with Session(engine) as s:
+                m = construir_arbol_matriz(s, comps_raiz, humedad_final_raiz, expandidos)
+            if m.get("error"):
+                messagebox.showerror("Error", f"No se pudo calcular la matriz: {m['error']}")
+                return
+            hoja = next((h for h in m["hojas"] if h["ruta"] == ruta), None)
+            if hoja is None or hoja.get("error") or not hoja.get("factor_heredado"):
+                messagebox.showerror("Error", "No se pudo ubicar este componente en la matriz.")
+                return
+
+            dueño_id = prod_id_raiz if len(ruta) <= 1 else int(ruta[-2].split(":")[1])
+            with Session(engine) as s:
+                dueño = s.get(Producto, dueño_id)
+                if dueño is None:
+                    messagebox.showerror("Error", "No se encontró el producto a modificar.")
+                    return
+                nombre_dueño = dueño.nombre
+                grupo = ([{"tipo": "ingrediente", "id": r.ingrediente_id,
+                           "nombre": r.ingrediente.id_unico, "pct": r.proporcion * 100.0}
+                          for r in dueño.receta_ingredientes]
+                         + [{"tipo": "producto", "id": c.hijo_id,
+                             "nombre": c.hijo.nombre, "pct": c.proporcion * 100.0}
+                            for c in dueño.receta_productos])
+                humedad_final_grupo = dueño.humedad_final
+
+            tipo_hoja, id_hoja_str = ruta[-1].split(":")
+            id_hoja = int(id_hoja_str)
+            idx = next((i for i, c in enumerate(grupo)
+                       if c["tipo"] == tipo_hoja and c["id"] == id_hoja), None)
+            if idx is None:
+                messagebox.showerror("Error", "No se encontró el componente en la receta actual.")
+                return
+
+            componentes_grupo = [{"tipo": c["tipo"], "id": c["id"],
+                                  "nombre": c["nombre"], "pct": c["pct"]} for c in grupo]
+            with Session(engine) as s:
+                datos_grupo = cargar_datos(s, componentes_grupo)
+            pcts_actuales = [c["pct"] for c in grupo]
+
+            prefijo_grupo = ruta[:-1]
+            aporte_grupo_actual = sum(h["valores"].get(clave_nutriente, 0.0) for h in m["hojas"]
+                                      if h["ruta"][:-1] == prefijo_grupo and not h.get("error"))
+            total_actual = sum(h["valores"].get(clave_nutriente, 0.0)
+                               for h in m["hojas"] if not h.get("error"))
+            aporte_resto = total_actual - aporte_grupo_actual
+            valor_deseado_grupo = valor_deseado - aporte_resto
+
+            r = buscar_objetivo(datos_grupo, pcts_actuales, idx, set(), humedad_final_grupo,
+                                hoja["factor_heredado"], clave_nutriente, valor_deseado_grupo)
+            nombre_var = grupo[idx]["nombre"]
+            if r["pct"] is None:
+                messagebox.showwarning("No se pudo calcular", r["mensaje"])
+                return
+            if not r["factible"]:
+                fuera_de_rango = ", ".join(
+                    f"{grupo[i]['nombre']}: {p:.2f}%" for i, p in enumerate(r["pcts_resultantes"])
+                    if p < -1e-6 or p > 100.0 + 1e-6)
+                texto = f"{r['mensaje']}\nValor calculado para '{nombre_var}': {r['pct']:.2f}%"
+                if fuera_de_rango:
+                    texto += f"\nTambién fuera de rango: {fuera_de_rango}"
+                messagebox.showwarning("No es posible alcanzar el objetivo", texto)
+                return
+
+            for i, c in enumerate(grupo):
+                c["pct"] = r["pcts_resultantes"][i]
+            self._detalle_persistir_grupo(prod_id_raiz, ruta, dueño_id, nombre_dueño, grupo)
+
+        self._mostrar_dialogo_rapido_objetivo(
+            nombre_nutriente, valor_total, nombre_componente, pct_actual or 0.0,
+            _confirmar, event)
+
     def _prod_editar_pct_matriz(self, ruta, texto):
         """Se confirmó un nuevo % efectivo en la celda de una hoja: rebalancea su grupo."""
         hoja = (self._prod_matriz_ultimo or {}).get(ruta)
@@ -2018,11 +3394,13 @@ class AppNutricion(tk.Tk):
 
         nuevo_pct_local = nuevo_efectivo / hoja["factor_herencia"]
         bloqueados_idx = self._prod_bloqueados_idx_de(ruta, grupo)
+        snap = self._prod_capturar_historial()
         err = rebalancear_grupo(grupo, idx, nuevo_pct_local, bloqueados_idx)
         if err:
             messagebox.showerror("No se pudo rebalancear", err)
             self._prod_actualizar_matriz()
             return
+        self._prod_empujar_historial(snap)
 
         if len(ruta) == 1:
             self._prod_refrescar_tree_receta()    # también actualiza total + matriz
@@ -2082,31 +3460,21 @@ class AppNutricion(tk.Tk):
         self._prod_gs_combo_variable["values"] = opciones_var
         self._prod_gs_rutas_por_etiqueta = mapa_var
 
-    def _prod_calcular_objetivo(self):
-        """Botón 'Calcular' del Goal Seek: resuelve el % exacto, sin aplicarlo aún."""
-        self._prod_gs_pendiente = None
-        self._prod_gs_btn_aplicar.config(state="disabled")
+    def _prod_resolver_objetivo(self, clave_nutriente, ruta, valor_deseado):
+        """
+        Núcleo del Goal Seek de una variable sobre el editor en curso —
+        compartido por el panel lateral de Buscar Objetivo y por "Solver /
+        Buscar objetivo" desde el menú contextual de una celda de la
+        matriz. No aplica nada, solo resuelve.
 
-        etiqueta_nut = self._prod_gs_combo_nutriente.get()
-        etiqueta_var = self._prod_gs_combo_variable.get()
-        valor_str = self._prod_gs_e_valor.get().strip().replace(",", ".")
-        if not etiqueta_nut or not etiqueta_var:
-            messagebox.showerror("Error", "Selecciona el nutriente objetivo y el componente variable.")
-            return
-        try:
-            valor_deseado = float(valor_str)
-        except ValueError:
-            messagebox.showerror("Error", "Ingresa un valor deseado numérico.")
-            return
-
-        clave_nutriente = self._prod_gs_nutriente_por_etiqueta[etiqueta_nut]
-        ruta = self._prod_gs_rutas_por_etiqueta[etiqueta_var]
+        Retorna (ok: bool, mensaje: str, pendiente: dict|None) — `pendiente`
+        es {"ruta","pct_local","factor_herencia"}, listo para
+        _prod_editar_pct_matriz(ruta, pct_local * factor_herencia).
+        """
         hoja = (self._prod_matriz_ultimo or {}).get(ruta)
         grupo, idx = self._prod_grupo_de(ruta) if hoja else (None, None)
         if hoja is None or grupo is None or idx is None or not hoja.get("factor_heredado"):
-            self._prod_gs_lbl_resultado.config(
-                text="⚠️ No se pudo ubicar la receta de este componente.", fg=COLOR_PELIGRO)
-            return
+            return False, "No se pudo ubicar la receta de este componente.", None
 
         bloqueados_idx = self._prod_bloqueados_idx_de(ruta, grupo)
         humedad_final_grupo = self._prod_humedad_final_de_grupo(ruta)
@@ -2136,26 +3504,100 @@ class AppNutricion(tk.Tk):
 
         nombre_var = grupo[idx]["nombre"]
         if r["pct"] is None:
-            self._prod_gs_lbl_resultado.config(text=f"⚠️ {r['mensaje']}", fg=COLOR_PELIGRO)
-            return
+            return False, r["mensaje"], None
 
         if r["factible"]:
+            mensaje = (f"'{nombre_var}' debe pasar a {r['pct']:.2f}% dentro de su receta "
+                      "(el resto de ese grupo se reescala proporcionalmente).")
+            pendiente = {"ruta": ruta, "pct_local": r["pct"],
+                        "factor_herencia": hoja["factor_herencia"]}
+            return True, mensaje, pendiente
+
+        fuera_de_rango = ", ".join(
+            f"{grupo[i]['nombre']}: {p:.2f}%" for i, p in enumerate(r["pcts_resultantes"])
+            if p < -1e-6 or p > 100.0 + 1e-6)
+        texto = f"{r['mensaje']}\nValor calculado para '{nombre_var}': {r['pct']:.2f}%"
+        if fuera_de_rango:
+            texto += f"  ·  también fuera de rango: {fuera_de_rango}"
+        return False, texto, None
+
+    def _prod_calcular_objetivo(self):
+        """Botón 'Calcular' del Goal Seek: resuelve el % exacto, sin aplicarlo aún."""
+        self._prod_gs_pendiente = None
+        self._prod_gs_btn_aplicar.config(state="disabled")
+
+        etiqueta_nut = self._prod_gs_combo_nutriente.get()
+        etiqueta_var = self._prod_gs_combo_variable.get()
+        valor_str = self._prod_gs_e_valor.get().strip().replace(",", ".")
+        if not etiqueta_nut or not etiqueta_var:
+            messagebox.showerror("Error", "Selecciona el nutriente objetivo y el componente variable.")
+            return
+        try:
+            valor_deseado = float(valor_str)
+        except ValueError:
+            messagebox.showerror("Error", "Ingresa un valor deseado numérico.")
+            return
+
+        clave_nutriente = self._prod_gs_nutriente_por_etiqueta[etiqueta_nut]
+        ruta = self._prod_gs_rutas_por_etiqueta[etiqueta_var]
+        ok, mensaje, pendiente = self._prod_resolver_objetivo(clave_nutriente, ruta, valor_deseado)
+        if ok:
             self._prod_gs_lbl_resultado.config(
-                text=(f"✅ '{nombre_var}' debe pasar a {r['pct']:.2f}% dentro de su receta "
-                     "(el resto de ese grupo se reescala proporcionalmente). "
-                     "Presiona Aplicar para confirmar."),
-                fg=COLOR_EXITO)
-            self._prod_gs_pendiente = {"ruta": ruta, "pct_local": r["pct"],
-                                       "factor_herencia": hoja["factor_herencia"]}
+                text=f"✅ {mensaje} Presiona Aplicar para confirmar.", fg=COLOR_EXITO)
+            self._prod_gs_pendiente = pendiente
             self._prod_gs_btn_aplicar.config(state="normal")
         else:
-            fuera_de_rango = ", ".join(
-                f"{grupo[i]['nombre']}: {p:.2f}%" for i, p in enumerate(r["pcts_resultantes"])
-                if p < -1e-6 or p > 100.0 + 1e-6)
-            texto = f"⚠️ {r['mensaje']}\nValor calculado para '{nombre_var}': {r['pct']:.2f}%"
-            if fuera_de_rango:
-                texto += f"  ·  también fuera de rango: {fuera_de_rango}"
-            self._prod_gs_lbl_resultado.config(text=texto, fg=COLOR_PELIGRO)
+            self._prod_gs_lbl_resultado.config(text=f"⚠️ {mensaje}", fg=COLOR_PELIGRO)
+
+    def _prod_sincronizar_panel_objetivo(self, ruta, clave_nutriente):
+        """Si el panel lateral de Buscar Objetivo existe, refleja en sus
+        combos la fila/columna usada desde el menú contextual de una celda
+        — para que quede sincronizado si el usuario sigue ajustando ahí."""
+        if not hasattr(self, "_prod_gs_combo_nutriente"):
+            return
+        etq_nut = next((e for e, c in getattr(self, "_prod_gs_nutriente_por_etiqueta", {}).items()
+                        if c == clave_nutriente), None)
+        if etq_nut:
+            self._prod_gs_combo_nutriente.set(etq_nut)
+        etq_var = next((e for e, r in getattr(self, "_prod_gs_rutas_por_etiqueta", {}).items()
+                        if r == ruta), None)
+        if etq_var:
+            self._prod_gs_combo_variable.set(etq_var)
+
+    def _prod_solver_desde_celda(self, ruta, clave_nutriente, valor_total, pct_actual,
+                                 nombre_componente, event):
+        """
+        "Solver / Buscar objetivo" desde el menú contextual de una celda de
+        la matriz del editor: fila y columna ya vienen de la celda, solo
+        falta el valor deseado. Reusa el mismo motor que el panel lateral
+        (_prod_resolver_objetivo) y lo aplica igual que "Aplicar"
+        (_prod_editar_pct_matriz) — en memoria, hasta que se presione
+        Guardar.
+        """
+        self._prod_sincronizar_panel_objetivo(ruta, clave_nutriente)
+        nombre_nutriente = (self._prod_matriz_filas or {}).get(clave_nutriente, clave_nutriente).strip()
+
+        def _confirmar(valor_deseado):
+            if hasattr(self, "_prod_gs_e_valor"):
+                self._prod_gs_e_valor.delete(0, tk.END)
+                self._prod_gs_e_valor.insert(0, f"{valor_deseado:g}")
+            ok, mensaje, pendiente = self._prod_resolver_objetivo(
+                clave_nutriente, ruta, valor_deseado)
+            if not ok:
+                messagebox.showwarning("No es posible alcanzar el objetivo", mensaje)
+                if hasattr(self, "_prod_gs_lbl_resultado"):
+                    self._prod_gs_lbl_resultado.config(text=f"⚠️ {mensaje}", fg=COLOR_PELIGRO)
+                return
+            pct_efectivo = pendiente["pct_local"] * pendiente["factor_herencia"]
+            self._prod_editar_pct_matriz(ruta, str(pct_efectivo))
+            if hasattr(self, "_prod_gs_lbl_resultado"):
+                self._prod_gs_lbl_resultado.config(text=f"✅ {mensaje}", fg=COLOR_EXITO)
+                self._prod_gs_pendiente = None
+                self._prod_gs_btn_aplicar.config(state="disabled")
+
+        self._mostrar_dialogo_rapido_objetivo(
+            nombre_nutriente, valor_total, nombre_componente, pct_actual or 0.0,
+            _confirmar, event)
 
     def _prod_aplicar_objetivo(self):
         """Botón 'Aplicar' del Goal Seek: confirma el último cálculo factible."""
@@ -2184,6 +3626,7 @@ class AppNutricion(tk.Tk):
             messagebox.showerror("Error", "Ingresa un porcentaje válido (número > 0).")
             return
         tipo, comp_id, nombre = self._prod_opciones[etiqueta]
+        self._prod_registrar_historial()
         # Un mismo componente (mismo tipo e id) no se duplica: se actualiza su %.
         for fila in self._prod_receta:
             if fila["tipo"] == tipo and fila["id"] == comp_id:
@@ -2201,6 +3644,7 @@ class AppNutricion(tk.Tk):
         if not sel:
             messagebox.showerror("Sin selección", "Selecciona una fila para quitar.")
             return
+        self._prod_registrar_historial()
         del self._prod_receta[int(sel[0])]
         self._prod_refrescar_tree_receta()
 
@@ -2253,16 +3697,13 @@ class AppNutricion(tk.Tk):
             self._vendible_var.set(p.es_vendible)
             self._tipo_alimento_var.set(p.tipo_alimento)
             self._tipo_alimento_anterior = p.tipo_alimento
+            self._prod_categoria_var.set(p.categoria.nombre if p.categoria else SIN_CATEGORIA)
             for campo in ("porcion_g", "gramaje_g"):
                 self._prod_entries[campo].delete(0, tk.END)
                 self._prod_entries[campo].insert(0, str(getattr(p, campo)))
-            self._prod_entries["semanas_caducidad_override"].delete(0, tk.END)
-            if p.semanas_caducidad_override is not None:
-                self._prod_entries["semanas_caducidad_override"].insert(
-                    0, str(p.semanas_caducidad_override))
-            self._prod_entries["trazas"].delete(0, tk.END)
-            if p.trazas:
-                self._prod_entries["trazas"].insert(0, p.trazas)
+            self._prod_entries["vida_util_dias_override"].delete(0, tk.END)
+            self._prod_entries["vida_util_dias_override"].insert(
+                0, self._dias_a_texto(p.vida_util_dias_override, self._unidad_vida_util))
             for rel in p.receta_ingredientes:
                 self._prod_receta.append({
                     "tipo": "ingrediente",
@@ -2427,7 +3868,6 @@ class AppNutricion(tk.Tk):
             raise ValueError(
                 f"Los porcentajes deben sumar 100%.\nTotal actual: {total_pct:.4f}%")
 
-        sv = self._prod_entries["semanas_caducidad_override"].get().strip()
         return {
             "nombre": nombre,
             "descripcion": desc,
@@ -2435,12 +3875,13 @@ class AppNutricion(tk.Tk):
             "critico": self._critico_var.get(),
             "es_vendible": self._vendible_var.get(),
             "tipo_alimento": self._tipo_alimento_var.get(),
+            "categoria_id": self.mapa_categorias.get(self._prod_categoria_var.get()),
             "porcion_g": float(
                 self._prod_entries["porcion_g"].get().strip().replace(",", ".") or "25"),
             "gramaje_g": float(
                 self._prod_entries["gramaje_g"].get().strip().replace(",", ".") or "200"),
-            "semanas_caducidad_override": int(sv) if sv else None,
-            "trazas": self._prod_entries["trazas"].get().strip() or None,
+            "vida_util_dias_override": self._texto_a_dias(
+                self._prod_entries["vida_util_dias_override"].get(), self._unidad_vida_util),
         }
 
     def _guardar_producto(self, modo, prod_id):
@@ -2455,9 +3896,9 @@ class AppNutricion(tk.Tk):
             humedad_f = campos["humedad_final"]
             critico, vendible = campos["critico"], campos["es_vendible"]
             porcion_g, gramaje_g = campos["porcion_g"], campos["gramaje_g"]
-            semanas_ov = campos["semanas_caducidad_override"]
-            trazas = campos["trazas"]
+            vida_util_ov = campos["vida_util_dias_override"]
             tipo_alimento = campos["tipo_alimento"]
+            categoria_id = campos["categoria_id"]
 
             with Session(engine) as s:
                 # Recetas anidadas elegidas como "clonar": se resuelven ANTES
@@ -2483,8 +3924,9 @@ class AppNutricion(tk.Tk):
                                 humedad_final=humedad_f, critico=critico,
                                 es_vendible=vendible,
                                 porcion_g=porcion_g, gramaje_g=gramaje_g,
-                                semanas_caducidad_override=semanas_ov,
-                                trazas=trazas, tipo_alimento=tipo_alimento)
+                                vida_util_dias_override=vida_util_ov,
+                                tipo_alimento=tipo_alimento,
+                                categoria_id=categoria_id)
                     s.add(p)
                     s.flush()
                     p.familia_id = p.id   # nace como v1 de su propia familia
@@ -2497,9 +3939,9 @@ class AppNutricion(tk.Tk):
                     p.es_vendible = vendible
                     p.porcion_g = porcion_g
                     p.gramaje_g = gramaje_g
-                    p.semanas_caducidad_override = semanas_ov
-                    p.trazas = trazas
+                    p.vida_util_dias_override = vida_util_ov
                     p.tipo_alimento = tipo_alimento
+                    p.categoria_id = categoria_id
                     p.receta_ingredientes = []
                     p.receta_productos = []
                     p.costos_operativos = []
@@ -2560,15 +4002,12 @@ class AppNutricion(tk.Tk):
                 humedad_pct  = p_l.humedad_final * 100.0
                 micros       = p_l.tabla_micronutrientes_filtrada()
                 descs        = p_l.evaluar_descriptores_micronutrientes()
-                ficha        = consolidar_etiquetado(p_l)
+                cfg          = s.get(ConfiguracionGlobal, 1)
+                ficha        = consolidar_etiquetado(
+                    p_l, texto_trazas_planta=cfg.texto_trazas_planta if cfg else None)
                 tipo_alimento_p = p_l.tipo_alimento
 
-                cad_info = {
-                    "prod_id": p.id,
-                    "efectiva": p_l.semanas_caducidad_efectiva(),
-                    "calculada": p_l.semanas_caducidad_calculada(),
-                    "override": p_l.semanas_caducidad_override,
-                }
+                cad_info = {"prod_id": p.id}
 
                 s.commit()
 
@@ -2628,9 +4067,9 @@ class AppNutricion(tk.Tk):
                 nueva.es_vendible = campos["es_vendible"]
                 nueva.porcion_g = campos["porcion_g"]
                 nueva.gramaje_g = campos["gramaje_g"]
-                nueva.semanas_caducidad_override = campos["semanas_caducidad_override"]
-                nueva.trazas = campos["trazas"]
+                nueva.vida_util_dias_override = campos["vida_util_dias_override"]
                 nueva.tipo_alimento = campos["tipo_alimento"]
+                nueva.categoria_id = campos["categoria_id"]
                 nueva.nombre = f"{campos['nombre']} — {nueva.etiqueta_version}"
                 s.commit()
                 nueva_id = nueva.id
@@ -2667,15 +4106,12 @@ class AppNutricion(tk.Tk):
                 humedad_pct  = p.humedad_final * 100.0
                 micros       = p.tabla_micronutrientes_filtrada()
                 descs        = p.evaluar_descriptores_micronutrientes()
-                ficha        = consolidar_etiquetado(p)
+                cfg          = s.get(ConfiguracionGlobal, 1)
+                ficha        = consolidar_etiquetado(
+                    p, texto_trazas_planta=cfg.texto_trazas_planta if cfg else None)
                 tipo_alimento_p = p.tipo_alimento
 
-                cad_info = {
-                    "prod_id": prod_id,
-                    "efectiva": p.semanas_caducidad_efectiva(),
-                    "calculada": p.semanas_caducidad_calculada(),
-                    "override": p.semanas_caducidad_override,
-                }
+                cad_info = {"prod_id": prod_id}
 
             self._mostrar_toplevel_nutricional(
                 f"Tabla Nutricional — {nombre}",

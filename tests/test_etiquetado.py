@@ -13,6 +13,7 @@ from src.database import Base
 from src.models.ingrediente import Ingrediente
 from src.models.producto import Producto, RecetaIngrediente, RecetaProducto
 from src.models import micronutriente  # noqa: F401  (registra los mappers)
+from src.models import categoria  # noqa: F401  (registra los mappers)
 from src.etiquetado import (consolidar_etiquetado, TIPO_ALERGENO,
                             TIPO_COLORANTE, TIPO_EDULCORANTE, TIPO_POLIALCOHOL,
                             TIPO_ADVERTENCIA, TIPO_TRAZA, LEYENDA_FENILALANINA,
@@ -33,7 +34,7 @@ def _arbol(s: Session) -> Producto:
     caseina = Ingrediente(nombre="Caseína", fabricante="Lácteos B",
                           declarables=["leche"], halal=True, kosher=True,
                           vegetariano=True, vegano=False, apto_celiacos=True,
-                          trazas="Puede contener soya.")
+                          trazas="Puede contener soya.")  # ignorado a propósito (ver abajo)
     colorante = Ingrediente(nombre="Amarillo Crepúsculo", fabricante="Aditivos D",
                             declarables=["amarillo_ocaso"], halal=True, kosher=True,
                             vegetariano=True, vegano=True, apto_celiacos=True)
@@ -44,7 +45,7 @@ def _arbol(s: Session) -> Producto:
     s.flush()
 
     extrusion = Producto(nombre="Extrusión",
-                         trazas="Elaborado en líneas que procesan maní.")
+                         trazas="Elaborado en líneas que procesan maní.")  # ignorado también
     extrusion.receta_ingredientes = [
         RecetaIngrediente(ingrediente=harina, proporcion=0.5),
         RecetaIngrediente(ingrediente=azucar, proporcion=0.5),
@@ -84,34 +85,48 @@ def test_consolidar_etiquetado():
                          ("Amarillo Crepúsculo", 10.0), ("Caseína", 8.0)], plano
         assert round(ficha.total_porcentaje, 6) == 100.0
 
-        # Unión de alérgenos y colorantes, en orden de catálogo (cereales con
-        # gluten primero, luego el resto de alérgenos, luego colorantes)
+        # Unión de alérgenos y colorantes: Gluten y sus cereales de origen
+        # (aquí solo Trigo) se consolidan en UNA sola declaración, primero
+        # en el orden; luego el resto de alérgenos, luego colorantes.
         assert [d.codigo for d in ficha.alergenos_directos] == [
-            "trigo", "leche", "amarillo_ocaso"]
-        assert ficha.texto_contiene() == "Contiene: Trigo, Leche."
+            "gluten", "leche", "amarillo_ocaso"]
+        assert ficha.texto_contiene() == "Contiene: Gluten (Trigo), Leche."
         assert ficha.texto_colorantes() == "Contiene colorante: Amarillo Crepúsculo."
 
         # String del envase: colorante en negrilla; "Caseína (Leche)" lleva el
-        # alérgeno al lado, "Harina de Trigo" no lo repite porque ya lo nombra;
-        # cierra con las trazas acumuladas (sin leyendas: no hay edulcorantes
-        # ni polialcoholes en este árbol)
+        # alérgeno al lado; "Harina de Trigo" se anota "(Gluten)" sin repetir
+        # "Trigo" entre paréntesis porque el propio nombre ya lo dice.
+        # Sin llamar con texto_trazas_planta, no hay trazas en la etiqueta —
+        # Ingrediente.trazas / Producto.trazas ya no se leen (centralizadas
+        # en ConfiguracionGlobal.texto_trazas_planta, ver más abajo).
         assert ficha.texto_ingredientes() == (
-            "Azúcar, Harina de Trigo, **Amarillo Crepúsculo**, Caseína (Leche). "
-            "Elaborado en líneas que procesan maní. Puede contener soya."
+            "Azúcar, Harina de Trigo (Gluten), **Amarillo Crepúsculo**, Caseína (Leche)"
         ), ficha.texto_ingredientes()
 
-        # Desglose sanitario: solo lo presente, con sus responsables. Las
-        # trazas suben desde un nodo intermedio (Extrusión) y desde una hoja.
+        # Desglose sanitario: solo lo presente, con sus responsables. Los
+        # campos trazas individuales (Extrusión, Caseína) quedan ignorados.
+        # "Gluten (Trigo)" lleva el cereal entre paréntesis porque esta vista
+        # SÍ declara el origen específico (a diferencia de la línea de
+        # ingrediente, que no lo repite si el propio nombre ya lo dice).
         assert [(a.nombre, a.tipo, a.responsables) for a in ficha.alertas] == [
-            ("Trigo", TIPO_ALERGENO, ("Harina de Trigo",)),
+            ("Gluten (Trigo)", TIPO_ALERGENO, ("Harina de Trigo",)),
             ("Leche", TIPO_ALERGENO, ("Caseína",)),
             ("Amarillo Crepúsculo", TIPO_COLORANTE, ("Amarillo Crepúsculo",)),
-            ("Elaborado en líneas que procesan maní.", TIPO_TRAZA, ("Extrusión",)),
-            ("Puede contener soya.", TIPO_TRAZA, ("Caseína",)),
         ], ficha.alertas
-        assert ficha.trazas_advertencias == [
-            "Elaborado en líneas que procesan maní.", "Puede contener soya."]
+        assert ficha.trazas_advertencias == []
         assert ficha.leyendas_obligatorias == []
+
+        # La única traza que SÍ aparece es la leyenda de planta, pasada
+        # explícitamente — ya no depende de ningún nodo del árbol BOM.
+        ficha_con_planta = consolidar_etiquetado(
+            final, texto_trazas_planta="Elaborado en líneas que también procesan maní y soya.")
+        assert ficha_con_planta.trazas_advertencias == [
+            "Elaborado en líneas que también procesan maní y soya."]
+        traza_planta = next(a for a in ficha_con_planta.alertas if a.tipo == TIPO_TRAZA)
+        assert traza_planta.responsables == ("Configuración de Planta",)
+        # Una leyenda de planta vacía o solo espacios no agrega nada.
+        assert consolidar_etiquetado(final, texto_trazas_planta="   ").trazas_advertencias == []
+        assert consolidar_etiquetado(final, texto_trazas_planta=None).trazas_advertencias == []
 
         # AND con culpables: la caseína rompe vegano, el trigo rompe celíacos
         # (pese a venir con apto_celiacos=True en la ficha del proveedor)

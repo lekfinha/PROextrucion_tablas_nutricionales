@@ -45,6 +45,7 @@ from src.database import Base
 if TYPE_CHECKING:
     from src.models.ingrediente import Ingrediente
     from src.models.micronutriente import ProductoMicronutriente
+    from src.models.categoria import Categoria
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -257,12 +258,18 @@ class Producto(Base):
     tipo_alimento: Mapped[str] = mapped_column(
         String, default="adulto", server_default="'adulto'")
 
+    # Taxonomía compartida con Ingrediente — ver src.models.categoria.Categoria.
+    categoria_id: Mapped[int | None] = mapped_column(
+        ForeignKey("categorias.id"), nullable=True, default=None)
+    categoria: Mapped["Categoria | None"] = relationship()
+
     # Trazabilidad
     fecha_creacion: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.now, nullable=False)
-    # Sobrescritura manual de la vida útil (semanas). Si es None se usa la
-    # calculada en cascada desde los componentes.
-    semanas_caducidad_override: Mapped[int | None] = mapped_column(
+    # Sobrescritura manual de la vida útil, en días. Si es None se usa la
+    # calculada en cascada desde los componentes. Unidad base siempre en
+    # días — la UI convierte según ConfiguracionGlobal.unidad_vida_util.
+    vida_util_dias_override: Mapped[int | None] = mapped_column(
         Integer, nullable=True, default=None)
 
     # ── Control de versiones ──────────────────────────────────────────────────
@@ -555,45 +562,48 @@ class Producto(Base):
         return False
 
     # ══════════════════════════════════════════════════════════════════════════
-    # CADUCIDAD EN CASCADA (semanas)
+    # VIDA ÚTIL EN CASCADA (días)
     #
-    # - Ingrediente (hoja): semanas_caducidad.
-    # - Producto: mínimo de las semanas de todos sus componentes (ingredientes
+    # Unidad base siempre en días — la UI convierte según
+    # ConfiguracionGlobal.unidad_vida_util, estos cálculos no la conocen.
+    #
+    # - Ingrediente (hoja): vida_util_dias.
+    # - Producto: mínimo de los días de todos sus componentes (ingredientes
     #   y productos hijos), propagado recursivamente hacia arriba.
-    # - semanas_caducidad_override permite fijar manualmente el valor (ej. por
+    # - vida_util_dias_override permite fijar manualmente el valor (ej. por
     #   el proceso), sin afectar el cálculo ni el desglose de componentes.
     # ══════════════════════════════════════════════════════════════════════════
 
-    def semanas_caducidad_calculada(self) -> int | None:
-        """Mínimo de semanas entre los componentes directos (None si no hay datos)."""
-        valores = [c["semanas"] for c in self.componentes_caducidad()
-                   if c["semanas"] is not None]
+    def vida_util_dias_calculada(self) -> int | None:
+        """Mínimo de días entre los componentes directos (None si no hay datos)."""
+        valores = [c["dias"] for c in self.componentes_vida_util()
+                   if c["dias"] is not None]
         return min(valores) if valores else None
 
-    def semanas_caducidad_efectiva(self) -> int | None:
+    def vida_util_dias_efectiva(self) -> int | None:
         """Valor vigente: la sobrescritura manual si existe, si no la calculada."""
-        if self.semanas_caducidad_override is not None:
-            return self.semanas_caducidad_override
-        return self.semanas_caducidad_calculada()
+        if self.vida_util_dias_override is not None:
+            return self.vida_util_dias_override
+        return self.vida_util_dias_calculada()
 
-    def componentes_caducidad(self) -> list[dict]:
+    def componentes_vida_util(self) -> list[dict]:
         """
         Componentes de UN nivel, ordenados de menor a mayor duración
         (los que no tienen dato quedan al final).
 
-        Cada elemento: {"tipo": "ingrediente"|"producto", "id", "nombre", "semanas"}
-        Para productos hijos, "semanas" es su duración efectiva.
+        Cada elemento: {"tipo": "ingrediente"|"producto", "id", "nombre", "dias"}
+        Para productos hijos, "dias" es su duración efectiva.
         """
         items = []
         for rel in self.receta_ingredientes:
             ing = rel.ingrediente
             items.append({"tipo": "ingrediente", "id": ing.id,
-                          "nombre": ing.nombre, "semanas": ing.semanas_caducidad})
+                          "nombre": ing.nombre, "dias": ing.vida_util_dias})
         for comp in self.receta_productos:
             h = comp.hijo
             items.append({"tipo": "producto", "id": h.id, "nombre": h.nombre,
-                          "semanas": h.semanas_caducidad_efectiva()})
-        items.sort(key=lambda c: (c["semanas"] is None, c["semanas"] or 0))
+                          "dias": h.vida_util_dias_efectiva()})
+        items.sort(key=lambda c: (c["dias"] is None, c["dias"] or 0))
         return items
 
     # ══════════════════════════════════════════════════════════════════════════
@@ -612,6 +622,30 @@ class Producto(Base):
 
     def __repr__(self) -> str:
         return f"<Producto id={self.id} nombre='{self.nombre}'>"
+
+
+def arbol_contiene(session, raiz_id: int, objetivo_id: int) -> bool:
+    """
+    ¿El árbol BOM de `raiz_id` contiene a `objetivo_id` en algún nivel,
+    directo o indirecto (vía receta_productos)? Usado al permutar un
+    componente por un Producto — si el candidato ya contiene (o es) el
+    producto cuya receta se está editando, insertarlo crearía un ciclo.
+    """
+    visitados: set[int] = set()
+
+    def _recorrer(pid: int) -> bool:
+        if pid in visitados:
+            return False
+        visitados.add(pid)
+        p = session.get(Producto, pid)
+        if p is None:
+            return False
+        for comp in p.receta_productos:
+            if comp.hijo_id == objetivo_id or _recorrer(comp.hijo_id):
+                return True
+        return False
+
+    return _recorrer(raiz_id)
 
 
 def clonar_version(session, original: "Producto", nombre_nuevo: str,
@@ -646,7 +680,8 @@ def clonar_version(session, original: "Producto", nombre_nuevo: str,
         humedad_final=original.humedad_final,
         trazas=original.trazas,
         tipo_alimento=original.tipo_alimento,
-        semanas_caducidad_override=original.semanas_caducidad_override,
+        categoria_id=original.categoria_id,
+        vida_util_dias_override=original.vida_util_dias_override,
         familia_id=original.familia_id,
         version_numero=siguiente,
         version_nota=nota,

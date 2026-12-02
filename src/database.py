@@ -2,7 +2,7 @@ import sys
 from pathlib import Path
 
 from sqlalchemy import create_engine
-from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.orm import DeclarativeBase, Session
 
 
 def _directorio_base() -> Path:
@@ -145,3 +145,88 @@ def asegurar_familia_version() -> int:
             con.exec_driver_sql(
                 "UPDATE productos SET familia_id = ? WHERE id = ?", (pid, pid))
     return len(filas)
+
+
+def migrar_vida_util_a_dias() -> list[str]:
+    """
+    Estandariza la vida útil a días (antes se guardaba en semanas):
+    ingredientes.semanas_caducidad → ingredientes.vida_util_dias (×7) y
+    productos.semanas_caducidad_override → productos.vida_util_dias_override
+    (×7), sin perder los valores ya cargados.
+
+    DEBE correr ANTES de migrar_columnas_faltantes(): ese paso genérico solo
+    sabe agregar columnas que el modelo actual declara (en blanco), no
+    copiar el valor desde la columna vieja — si corriera primero, la columna
+    nueva nacería vacía y los datos antiguos en semanas quedarían huérfanos
+    en una columna que el modelo ya no conoce.
+
+    Idempotente: no hace nada si la columna nueva ya existe o si la vieja
+    nunca existió (base ya migrada, o completamente nueva).
+    """
+    cambios: list[str] = []
+    with engine.begin() as con:
+        existentes_ing = {fila[1] for fila in
+                          con.exec_driver_sql('PRAGMA table_info("ingredientes")')}
+        if existentes_ing and "vida_util_dias" not in existentes_ing \
+                and "semanas_caducidad" in existentes_ing:
+            con.exec_driver_sql(
+                'ALTER TABLE "ingredientes" ADD COLUMN "vida_util_dias" INTEGER')
+            con.exec_driver_sql(
+                'UPDATE "ingredientes" SET "vida_util_dias" = "semanas_caducidad" * 7 '
+                'WHERE "semanas_caducidad" IS NOT NULL')
+            con.exec_driver_sql(
+                'ALTER TABLE "ingredientes" DROP COLUMN "semanas_caducidad"')
+            cambios.append("ingredientes.semanas_caducidad(semanas)→vida_util_dias(días) ×7")
+
+        existentes_prod = {fila[1] for fila in
+                           con.exec_driver_sql('PRAGMA table_info("productos")')}
+        if existentes_prod and "vida_util_dias_override" not in existentes_prod \
+                and "semanas_caducidad_override" in existentes_prod:
+            con.exec_driver_sql(
+                'ALTER TABLE "productos" ADD COLUMN "vida_util_dias_override" INTEGER')
+            con.exec_driver_sql(
+                'UPDATE "productos" SET "vida_util_dias_override" = '
+                '"semanas_caducidad_override" * 7 '
+                'WHERE "semanas_caducidad_override" IS NOT NULL')
+            con.exec_driver_sql(
+                'ALTER TABLE "productos" DROP COLUMN "semanas_caducidad_override"')
+            cambios.append(
+                "productos.semanas_caducidad_override(semanas)→vida_util_dias_override(días) ×7")
+    return cambios
+
+
+def asegurar_configuracion_global() -> bool:
+    """
+    Crea el registro único (id=1) de ConfiguracionGlobal si todavía no
+    existe — requiere que la tabla ya exista (create_all corrido antes).
+    Idempotente. Retorna True si tuvo que crearlo.
+    """
+    from src.models.configuracion import ConfiguracionGlobal
+    with Session(engine) as s:
+        if s.get(ConfiguracionGlobal, 1) is not None:
+            return False
+        s.add(ConfiguracionGlobal(id=1))
+        s.commit()
+    return True
+
+
+def asegurar_gluten_desde_cereales() -> int:
+    """
+    Gluten pasó a ser un alérgeno padre separado (ver src.etiquetado.
+    CODIGO_GLUTEN_PADRE) — un ingrediente ya guardado con algún cereal
+    (trigo/avena/cebada/centeno/espelta) en `declarables` pero sin el
+    código "gluten" todavía, lo recibe aquí. Idempotente — solo toca los
+    que de verdad les falta. Retorna cuántos se actualizaron.
+    """
+    from src.models.ingrediente import Ingrediente
+    from src.etiquetado import CODIGOS_GLUTEN, CODIGO_GLUTEN_PADRE
+    n = 0
+    with Session(engine) as s:
+        for ing in s.query(Ingrediente).all():
+            codigos = ing.declarables or []
+            if set(codigos) & CODIGOS_GLUTEN and CODIGO_GLUTEN_PADRE not in codigos:
+                ing.declarables = [*codigos, CODIGO_GLUTEN_PADRE]
+                n += 1
+        if n:
+            s.commit()
+    return n

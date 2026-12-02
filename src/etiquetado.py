@@ -7,7 +7,8 @@ objeto las reglas de herencia legal:
 
   - Ingredientes       → suma      (% acumulado, agrupado por nombre, orden desc)
   - Alérgenos/aditivos → unión  (OR)  — basta un ingrediente para heredarlos
-  - Trazas             → unión  (OR)  — suben desde cualquier nodo de la rama
+  - Trazas             → una sola leyenda de planta (ConfiguracionGlobal.
+                          texto_trazas_planta), ya no por ingrediente/producto
   - Leyendas obligatorias → unión (OR) — se disparan si CUALQUIER hoja las activa
   - Requerimientos     → intersección (AND) — todas las hojas deben cumplirlo
 
@@ -65,19 +66,24 @@ ETIQUETAS_TIPO: dict[str, str] = {
 
 DECLARABLES: dict[str, tuple[str, str]] = {
     # ── A. Alérgenos oficiales (Res. Ex. 427/2010, Art. 107 letra h) ──
+    # Gluten es el alérgeno principal; trigo/avena/cebada/centeno/espelta son
+    # sus sub-opciones (el cereal de origen) — muchas fichas técnicas solo
+    # declaran "contiene gluten" sin detallar el cereal, por eso el padre se
+    # puede marcar solo (ver CODIGOS_GLUTEN / CODIGO_GLUTEN_PADRE más abajo).
+    "gluten":               ("Gluten",                         TIPO_ALERGENO),
     "trigo":                ("Trigo",                          TIPO_ALERGENO),
     "avena":                ("Avena",                          TIPO_ALERGENO),
     "cebada":               ("Cebada",                         TIPO_ALERGENO),
     "centeno":              ("Centeno",                        TIPO_ALERGENO),
     "espelta":              ("Espelta",                        TIPO_ALERGENO),
-    "crustaceos":           ("Crustáceos",                     TIPO_ALERGENO),
     "huevo":                ("Huevo",                          TIPO_ALERGENO),
-    "pescado":              ("Pescado",                        TIPO_ALERGENO),
     "mani":                 ("Maní",                           TIPO_ALERGENO),
-    "soya":                 ("Soya",                           TIPO_ALERGENO),
     "leche":                ("Leche",                          TIPO_ALERGENO),
-    "frutos_secos":         ("Frutos Secos",                   TIPO_ALERGENO),
     "sulfitos":             ("Sulfitos",                       TIPO_ALERGENO),
+    "crustaceos":           ("Crustáceos",                     TIPO_ALERGENO),
+    "pescado":              ("Pescado",                        TIPO_ALERGENO),
+    "soya":                 ("Soya",                           TIPO_ALERGENO),
+    "frutos_secos":         ("Frutos Secos",                   TIPO_ALERGENO),
 
     # ── B. Colorantes de rotulación destacada (Art. 136) ──
     "tartrazina":           ("Tartrazina",                     TIPO_COLORANTE),
@@ -124,8 +130,12 @@ SIN_CODES: dict[str, str] = {
 }
 
 # Códigos que implican gluten: anulan el requerimiento "apto para celíacos"
-# (Art. 107 letra h, ítem 1: trigo, avena, cebada, centeno, espelta).
+# (Art. 107 letra h, ítem 1: trigo, avena, cebada, centeno, espelta). El
+# padre "gluten" se puede marcar solo (ficha que no detalla el cereal) y
+# también anula "apto para celíacos" — ver CODIGOS_GLUTEN_FAMILIA.
 CODIGOS_GLUTEN = {"trigo", "avena", "cebada", "centeno", "espelta"}
+CODIGO_GLUTEN_PADRE = "gluten"
+CODIGOS_GLUTEN_FAMILIA = CODIGOS_GLUTEN | {CODIGO_GLUTEN_PADRE}
 
 # Códigos que disparan la advertencia de fenilcetonuria (Art. 146).
 CODIGOS_FENILALANINA = {"aspartamo", "aspartamo_acesulfamo"}
@@ -200,10 +210,26 @@ class LineaIngrediente:
         "Huevo"   + huevo        → "Huevo"              (no se repite)
         "Amarillo Crepúsculo" + tartrazina → "**Amarillo Crepúsculo**"
         "Aspartamo" + aspartamo  → "**ASPARTAMO**"
+        "Harina de Trigo" + gluten+trigo → "Harina de Trigo (Gluten)" (Trigo
+          no se repite: el propio nombre ya lo dice)
         """
         texto = self.nombre
-        faltantes = [DECLARABLES[c][0] for c in self.declarables
+        # Gluten y sus cereales de origen se anotan como UNA sola etiqueta
+        # ("Gluten" o "Gluten (Avena)"), nunca como entradas sueltas
+        # repetidas para el mismo ingrediente — y un cereal que el nombre
+        # ya menciona (como "Trigo" en "Harina de Trigo") no se repite dentro
+        # del paréntesis, igual que cualquier otro alérgeno.
+        faltantes = []
+        tiene_gluten = CODIGO_GLUTEN_PADRE in self.declarables or \
+            bool(set(self.declarables) & CODIGOS_GLUTEN)
+        if tiene_gluten and not _nombra_al_alergeno(self.nombre, "Gluten"):
+            cereales = [DECLARABLES[c][0] for c in self.declarables if c in CODIGOS_GLUTEN
+                       and not _nombra_al_alergeno(self.nombre, DECLARABLES[c][0])]
+            etiqueta_gluten = f"Gluten ({', '.join(cereales)})" if cereales else "Gluten"
+            faltantes.append(etiqueta_gluten)
+        faltantes += [DECLARABLES[c][0] for c in self.declarables
                      if DECLARABLES.get(c, ("", ""))[1] == TIPO_ALERGENO
+                     and c not in CODIGOS_GLUTEN_FAMILIA
                      and not _nombra_al_alergeno(self.nombre, DECLARABLES[c][0])]
         if faltantes:
             texto += f" ({', '.join(faltantes)})"
@@ -298,13 +324,22 @@ class FichaEtiquetado:
         return " ".join(self.trazas_advertencias)
 
 
-def consolidar_etiquetado(producto: "Producto") -> FichaEtiquetado:
+def consolidar_etiquetado(
+    producto: "Producto", texto_trazas_planta: str | None = None,
+) -> FichaEtiquetado:
     """
     Aplana el árbol BOM de `producto` y consolida su información de etiquetado.
 
     Los componentes con proporción <= 0 se ignoran: una fila en cero es un
     residuo de edición, no un ingrediente del producto, y arrastraría alertas
     inexistentes a la etiqueta.
+
+    `texto_trazas_planta`: leyenda única de contaminación cruzada de toda la
+    fábrica (ConfiguracionGlobal.texto_trazas_planta) — las trazas ya no se
+    declaran por ingrediente ni por producto individual, dependen de las
+    líneas compartidas de la planta completa. Si se pasa (no vacía), se
+    agrega como una fila más de TIPO_TRAZA, igual que cualquier otra — así
+    texto_ingredientes()/texto_trazas() ya la incluyen sin cambios.
 
     Lanza ValueError si la receta tiene un ciclo (un producto que se contiene
     a sí mismo, directa o indirectamente).
@@ -335,10 +370,6 @@ def consolidar_etiquetado(producto: "Producto") -> FichaEtiquetado:
                 f"(ruta de productos: {' → '.join(map(str, ruta + (nodo.id,)))}).")
         ruta = ruta + (nodo.id,)
 
-        # Las trazas de un nodo intermedio son de proceso/planta y suben igual;
-        # el responsable es el producto mismo, no una materia prima.
-        _anotar_traza(getattr(nodo, "trazas", None), nodo.nombre)
-
         for rel in nodo.receta_ingredientes:
             if rel.proporcion <= 0:
                 continue
@@ -359,14 +390,13 @@ def consolidar_etiquetado(producto: "Producto") -> FichaEtiquetado:
             if getattr(ing, "cafeina_taurina", False):
                 cafeina[linea.nombre] = None
 
-            _anotar_traza(ing.trazas, linea.nombre)
-
             for campo in incumplen:
-                # Un cereal con gluten invalida el "apto para celíacos" aunque
-                # la ficha de la materia prima venga marcada por error.
+                # Gluten (con o sin cereal específico) invalida el "apto
+                # para celíacos" aunque la ficha de la materia prima venga
+                # marcada por error.
                 falla = not getattr(ing, campo, False) or (
                     campo == "apto_celiacos"
-                    and bool(set(codigos_ing) & CODIGOS_GLUTEN))
+                    and bool(set(codigos_ing) & CODIGOS_GLUTEN_FAMILIA))
                 if falla:
                     incumplen[campo][linea.nombre] = None
 
@@ -376,6 +406,7 @@ def consolidar_etiquetado(producto: "Producto") -> FichaEtiquetado:
             _visitar(comp.hijo, factor * comp.proporcion, ruta)
 
     _visitar(producto, 1.0, ())
+    _anotar_traza(texto_trazas_planta, "Configuración de Planta")
 
     ingredientes = sorted(lineas.values(), key=lambda l: (-l.porcentaje, l.nombre))
 
@@ -386,12 +417,30 @@ def consolidar_etiquetado(producto: "Producto") -> FichaEtiquetado:
     requerimientos = {campo: list(por_peso(nombres))
                       for campo, nombres in incumplen.items()}
 
-    # Declaraciones directas del catálogo (alérgenos, colorantes, edulcorantes,
-    # polialcoholes): orden del catálogo; un código desconocido (dato antiguo
-    # o norma nueva) nunca se descarta, se declara igual como alérgeno al final.
-    alertas = [Alerta(DECLARABLES[c][0], DECLARABLES[c][1],
-                      por_peso(responsables[c]), c)
-               for c in DECLARABLES if c in responsables]
+    # Gluten y sus cereales de origen son UNA sola declaración, nunca una
+    # fila por cereal: "Gluten" si nadie especificó el cereal en el árbol,
+    # "Gluten (Trigo, Avena)" si alguno sí (ver CODIGOS_GLUTEN_FAMILIA).
+    resp_gluten: dict[str, None] = {}
+    cereales_declarados: list[str] = []
+    for c in (CODIGO_GLUTEN_PADRE, *CODIGOS_GLUTEN):
+        if c in responsables:
+            resp_gluten.update(responsables[c])
+            if c != CODIGO_GLUTEN_PADRE:
+                cereales_declarados.append(DECLARABLES[c][0])
+    alertas = []
+    if resp_gluten:
+        nombre_gluten = (f"Gluten ({', '.join(cereales_declarados)})"
+                         if cereales_declarados else "Gluten")
+        alertas.append(Alerta(nombre_gluten, TIPO_ALERGENO,
+                              por_peso(resp_gluten), CODIGO_GLUTEN_PADRE))
+
+    # Resto de declaraciones directas del catálogo (alérgenos, colorantes,
+    # edulcorantes, polialcoholes): orden del catálogo; un código desconocido
+    # (dato antiguo o norma nueva) nunca se descarta, se declara igual como
+    # alérgeno al final.
+    alertas += [Alerta(DECLARABLES[c][0], DECLARABLES[c][1],
+                       por_peso(responsables[c]), c)
+               for c in DECLARABLES if c in responsables and c not in CODIGOS_GLUTEN_FAMILIA]
     alertas += [Alerta(c.replace("_", " ").capitalize(), TIPO_ALERGENO,
                        por_peso(responsables[c]), c)
                 for c in sorted(responsables.keys() - DECLARABLES.keys())]
