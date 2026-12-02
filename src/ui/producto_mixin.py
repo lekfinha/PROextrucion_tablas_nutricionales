@@ -455,6 +455,7 @@ class ProductoMixin:
             ("nombre",        "Nombre:"),
             ("descripcion",   "Descripción (opcional):"),
             ("humedad_final", "Humedad final (%):"),
+            ("densidad",      "Densidad (g/ml) — vacío si es sólido:"),
         ]
         campos.extend([
             ("porcion_g",     "Porción (g):"),
@@ -1580,6 +1581,8 @@ class ProductoMixin:
             self._prod_entries["descripcion"].insert(0, p.descripcion or "")
             self._prod_entries["humedad_final"].delete(0, tk.END)
             self._prod_entries["humedad_final"].insert(0, str(round(p.humedad_final * 100.0, 6)))
+            if p.densidad is not None:
+                self._prod_entries["densidad"].insert(0, str(p.densidad))
             self._critico_var.set(p.critico)
             self._vendible_var.set(p.es_vendible)
             self._tipo_alimento_var.set(p.tipo_alimento)
@@ -1792,6 +1795,7 @@ class ProductoMixin:
             "tipo_alimento": self._tipo_alimento_var.get(),
             "categoria_id": self.mapa_categorias.get(self._prod_categoria_var.get()),
             "normativa_id": self.mapa_normativas.get(self._prod_normativa_var.get()),
+            "densidad": _num("densidad", None),
             "porcion_g": _num("porcion_g", 25.0),
             "gramaje_g": _num("gramaje_g", 200.0),
             "vida_util_dias_override": self._texto_a_dias(
@@ -1861,12 +1865,13 @@ class ProductoMixin:
             tipo_alimento = campos["tipo_alimento"]
             categoria_id = campos["categoria_id"]
             normativa_id = campos["normativa_id"]
+            densidad = campos["densidad"]
 
             campos = {"nombre": nombre, "descripcion": desc, "humedad_final": humedad_f,
                      "critico": critico, "es_vendible": vendible, "porcion_g": porcion_g,
                      "gramaje_g": gramaje_g, "vida_util_dias_override": vida_util_ov,
                      "tipo_alimento": tipo_alimento, "categoria_id": categoria_id,
-                     "normativa_id": normativa_id}
+                     "normativa_id": normativa_id, "densidad": densidad}
 
             with Session(engine) as s:
                 # Recetas anidadas elegidas como "clonar": se resuelven ANTES

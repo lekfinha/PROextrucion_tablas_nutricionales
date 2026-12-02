@@ -13,6 +13,8 @@ Ejecutar:  pytest tests/test_normativas_json.py
 """
 
 import json
+import os
+import tempfile
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
@@ -25,7 +27,9 @@ from src.models import micronutriente, categoria  # noqa: F401  (registra los ma
 from src.etiquetado import consolidar_etiquetado
 from src.normativas import (PERFIL_CL_RSA, obtener_perfil_cl_rsa, calcular_sellos,
                             calcular_sellos_json, evaluar_micronutrientes_json,
-                            validar_alimento_infantil, redondear_valor_json)
+                            validar_alimento_infantil, redondear_valor_json,
+                            nutrientes_ocultos_tabla_json)
+from src.services import normativa_service
 from src.utils.redondeo import redondear_minsal
 
 
@@ -245,6 +249,182 @@ def test_obtener_perfil_cl_rsa_no_muta_el_original():
     print("OK — obtener_perfil_cl_rsa() devuelve una copia profunda independiente")
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# Fase 3: sólido/líquido, umbral adicional dinámico, reglas_condicionales,
+# negrita de alérgenos (OR de flags), prefijo_trazas, import/export
+# ──────────────────────────────────────────────────────────────────────────────
+
+def test_sellos_producto_liquido_usa_umbrales_liquidos():
+    """Mismo valor de sodio (150mg/100g): no alcanza el umbral sólido (400)
+    pero sí el líquido (100) — es_liquido=True debe usar umbrales_liquidos."""
+    d = {"sodio_mg": 150.0}
+    e = {}
+    solido = calcular_sellos_json(PERFIL_CL_RSA, d, e, critico=False, es_liquido=False)
+    liquido = calcular_sellos_json(PERFIL_CL_RSA, d, e, critico=False, es_liquido=True)
+    sello_solido = next(r for r in solido if r["nombre"] == "Alto en Sodio")
+    sello_liquido = next(r for r in liquido if r["nombre"] == "Alto en Sodio")
+    assert sello_solido["resultado"] == "Sin Sello"
+    assert sello_liquido["resultado"] == "Con Sello"
+    print("OK — es_liquido=True evalúa contra sellos_advertencia.umbrales_liquidos")
+
+
+def test_sellos_liquido_cae_a_solidos_si_vacio():
+    """Si un perfil clonado no define umbrales_liquidos, es_liquido=True no
+    debe dejar de evaluar — cae a umbrales_solidos."""
+    perfil = obtener_perfil_cl_rsa()
+    perfil["sellos_advertencia"]["umbrales_liquidos"] = []
+    d = {"sodio_mg": 450.0}
+    resultado = calcular_sellos_json(perfil, d, {}, critico=False, es_liquido=True)
+    sello = next(r for r in resultado if r["nombre"] == "Alto en Sodio")
+    assert sello["resultado"] == "Con Sello"   # evaluado con el umbral sólido (400), no 0 sellos
+    print("OK — umbrales_liquidos vacío cae a umbrales_solidos en vez de no evaluar nada")
+
+
+def test_sello_adicional_grasas_trans_dinamico():
+    """Un perfil clonado agrega un umbral para acidos_grasos_trans_g (no
+    existe en CL_RSA) — calcular_sellos_json debe evaluarlo sin cambios de
+    código, igual que los 4 nutrientes originales."""
+    perfil = obtener_perfil_cl_rsa()
+    perfil["sellos_advertencia"]["umbrales_solidos"].append({
+        "campo": "acidos_grasos_trans_g", "umbral": 0.5,
+        "nombre": "Alto en Grasas Trans", "requiere_critico": True})
+
+    d_bajo = {"acidos_grasos_trans_g": 0.1}
+    d_alto = {"acidos_grasos_trans_g": 0.8}
+    resultado_bajo = calcular_sellos_json(perfil, d_bajo, {}, critico=True)
+    resultado_alto = calcular_sellos_json(perfil, d_alto, {}, critico=True)
+    nombres = [r["nombre"] for r in resultado_bajo if r["categoria"] == "Sello"]
+    assert "Alto en Grasas Trans" in nombres
+    assert next(r for r in resultado_bajo if r["nombre"] == "Alto en Grasas Trans")["resultado"] == "Sin Sello"
+    assert next(r for r in resultado_alto if r["nombre"] == "Alto en Grasas Trans")["resultado"] == "Con Sello"
+    # CL_RSA sin el umbral agregado no lo evalúa (no se filtró al original).
+    assert "Alto en Grasas Trans" not in [
+        r["nombre"] for r in calcular_sellos_json(PERFIL_CL_RSA, d_alto, {}, critico=True)]
+    print("OK — un umbral nuevo (grasas trans) se evalúa dinámicamente sin tocar el motor")
+
+
+def test_reglas_condicionales_ocultan_desglose_de_grasas():
+    """grasa_total/porción <= 3.0 oculta grasa_saturada/mono/poli/colesterol
+    (si no están en nutrientes_siempre_visibles); por encima, no oculta nada."""
+    oculta = nutrientes_ocultos_tabla_json(
+        PERFIL_CL_RSA, {"grasa_total_g": 0.4}, {"grasa_total_g": 0.1})
+    assert oculta == {"grasa_saturada_g", "grasa_monoinsaturada_g",
+                      "grasa_poliinsaturada_g", "colesterol_mg"}
+    sin_ocultar = nutrientes_ocultos_tabla_json(
+        PERFIL_CL_RSA, {"grasa_total_g": 4.0}, {"grasa_total_g": 5.0})
+    assert sin_ocultar == set()
+    print("OK — reglas_condicionales oculta el desglose de grasas solo bajo el umbral")
+
+
+def test_nutrientes_siempre_visibles_gana_a_la_regla():
+    perfil = obtener_perfil_cl_rsa()
+    perfil["tabla_nutricional"]["nutrientes_siempre_visibles"].append("colesterol_mg")
+    oculta = nutrientes_ocultos_tabla_json(
+        perfil, {"grasa_total_g": 0.4}, {"grasa_total_g": 0.1})
+    assert "colesterol_mg" not in oculta
+    assert "grasa_saturada_g" in oculta
+    print("OK — nutrientes_siempre_visibles protege un nutriente puntual de la regla")
+
+
+def test_negrita_alergenos_por_flag_de_alergenos_o_ingredientes():
+    """alergenos.destacar_en_lista_ingredientes también activa la negrita
+    de alérgenos, no solo ingredientes_y_aditivos.destacar_negrita.alergenos."""
+    engine = _engine()
+    with Session(engine) as s:
+        leche = Ingrediente(nombre="Suero", fabricante="A", declarables=["leche"])
+        s.add(leche)
+        s.flush()
+        prod = Producto(nombre="Postre Lácteo")
+        prod.receta_ingredientes = [RecetaIngrediente(ingrediente=leche, proporcion=1.0)]
+        s.add(prod)
+        s.commit()
+
+        perfil = obtener_perfil_cl_rsa()
+        perfil["ingredientes_y_aditivos"]["destacar_negrita"]["alergenos"] = False
+        perfil["alergenos"]["destacar_en_lista_ingredientes"] = True
+        texto = consolidar_etiquetado(prod, perfil=perfil).texto_ingredientes()
+        assert "**Suero (Leche)**" in texto, texto
+    print("OK — alergenos.destacar_en_lista_ingredientes también activa la negrita")
+
+
+def test_prefijo_trazas_se_aplica_sin_duplicar():
+    engine = _engine()
+    with Session(engine) as s:
+        ing = Ingrediente(nombre="Base", fabricante="A")
+        s.add(ing)
+        s.flush()
+        prod = Producto(nombre="Con Trazas")
+        prod.receta_ingredientes = [RecetaIngrediente(ingrediente=ing, proporcion=1.0)]
+        s.add(prod)
+        s.commit()
+
+        perfil = obtener_perfil_cl_rsa()
+        perfil["alergenos"]["prefijo_trazas"] = "Puede contener trazas de:"
+
+        ficha_sin_perfil = consolidar_etiquetado(prod, texto_trazas_planta="maní y soya.")
+        assert ficha_sin_perfil.texto_trazas() == "maní y soya."   # sin perfil, texto libre intacto
+
+        ficha_con_perfil = consolidar_etiquetado(
+            prod, texto_trazas_planta="maní y soya.", perfil=perfil)
+        assert ficha_con_perfil.texto_trazas() == "Puede contener trazas de: maní y soya."
+
+        # Si el texto YA empieza con el prefijo, no se duplica.
+        ficha_ya_prefijada = consolidar_etiquetado(
+            prod, texto_trazas_planta="Puede contener trazas de: maní.", perfil=perfil)
+        assert ficha_ya_prefijada.texto_trazas() == "Puede contener trazas de: maní."
+    print("OK — prefijo_trazas se antepone con un perfil, nunca se duplica")
+
+
+def test_exportar_importar_perfil_json_roundtrip():
+    """Ida y vuelta por archivo (lo que hacen los botones Exportar/Importar
+    de normativa_mixin.py): validar_configuracion_json es la validación
+    real que corre al importar."""
+    datos_exportados = {
+        "codigo": "TEST_EXPORT", "nombre": "Test Export", "pais": "Testlandia",
+        "descripcion": "normativa de prueba", "configuracion_json": PERFIL_CL_RSA,
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        ruta = os.path.join(tmp, "exportado.json")
+        with open(ruta, "w", encoding="utf-8") as f:
+            json.dump(datos_exportados, f, indent=2, ensure_ascii=False)
+
+        with open(ruta, "r", encoding="utf-8") as f:
+            importado = json.load(f)
+        assert importado["codigo"] == "TEST_EXPORT"
+        perfil_validado = normativa_service.validar_configuracion_json(
+            json.dumps(importado["configuracion_json"]))
+        assert perfil_validado == PERFIL_CL_RSA
+    print("OK — exportar/importar un perfil completo por archivo da ida y vuelta exacta")
+
+
+def test_importar_archivo_malformado_falla_con_error_claro():
+    with tempfile.TemporaryDirectory() as tmp:
+        ruta_sin_json = os.path.join(tmp, "roto.json")
+        with open(ruta_sin_json, "w", encoding="utf-8") as f:
+            f.write("{esto no es json valido")
+        with open(ruta_sin_json, "r", encoding="utf-8") as f:
+            texto = f.read()
+        try:
+            json.loads(texto)
+        except json.JSONDecodeError:
+            pass
+        else:
+            raise AssertionError("el archivo de prueba debía ser JSON inválido")
+
+        ruta_sin_bloques = os.path.join(tmp, "incompleto.json")
+        with open(ruta_sin_bloques, "w", encoding="utf-8") as f:
+            json.dump({"metadata": {}}, f)
+        with open(ruta_sin_bloques, "r", encoding="utf-8") as f:
+            incompleto = json.load(f)
+        try:
+            normativa_service.validar_configuracion_json(json.dumps(incompleto))
+        except ValueError as exc:
+            assert "Faltan bloques" in str(exc)
+        else:
+            raise AssertionError("debía fallar por bloques faltantes")
+    print("OK — importar un archivo malformado (JSON inválido o bloques faltantes) falla claro")
+
+
 if __name__ == "__main__":
     test_paridad_sellos_cl_rsa_via_json_guardado()
     test_paridad_redondeo_minsal()
@@ -255,3 +435,12 @@ if __name__ == "__main__":
     test_normativa_personalizada_negritas()
     test_normativa_personalizada_ddr_y_sulfitos()
     test_obtener_perfil_cl_rsa_no_muta_el_original()
+    test_sellos_producto_liquido_usa_umbrales_liquidos()
+    test_sellos_liquido_cae_a_solidos_si_vacio()
+    test_sello_adicional_grasas_trans_dinamico()
+    test_reglas_condicionales_ocultan_desglose_de_grasas()
+    test_nutrientes_siempre_visibles_gana_a_la_regla()
+    test_negrita_alergenos_por_flag_de_alergenos_o_ingredientes()
+    test_prefijo_trazas_se_aplica_sin_duplicar()
+    test_exportar_importar_perfil_json_roundtrip()
+    test_importar_archivo_malformado_falla_con_error_claro()

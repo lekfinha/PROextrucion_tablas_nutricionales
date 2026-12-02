@@ -155,22 +155,30 @@ def _destacadores_json(cfg: dict, tabla_100g: dict[str, float],
 
 
 def calcular_sellos_json(perfil: dict, tabla_100g: dict[str, float],
-                         tabla_porcion: dict[str, float], critico: bool) -> list[dict]:
+                         tabla_porcion: dict[str, float], critico: bool,
+                         es_liquido: bool = False) -> list[dict]:
     """
     Sellos de advertencia + destacadores, enteramente guiados por
     perfil["sellos_advertencia"]/perfil["descriptores_nutricionales"].
 
-    Nota de alcance: hoy evalúa siempre contra `umbrales_solidos` — el
-    modelo de datos (Producto) todavía no distingue sólido/líquido, así que
-    no hay señal con la que elegir `umbrales_liquidos` sin inventar un dato
-    que no existe. El bloque líquido queda en el perfil, listo para usarse
-    el día que ese dato exista.
+    `es_liquido`: si es True, evalúa contra `umbrales_liquidos` en vez de
+    `umbrales_solidos` — salvo que `umbrales_liquidos` esté vacío/ausente,
+    donde se cae a `umbrales_solidos` igual (mejor evaluar con el umbral
+    equivocado que no evaluar nada). La señal de sólido/líquido la decide
+    el llamador (ver Producto.densidad); este motor solo recibe el booleano.
+
+    Cada umbral es una entrada genérica {"campo", "umbral", "nombre",
+    "requiere_critico"} — un perfil clonado puede agregar cualquier campo
+    de la tabla nutricional (ej. "acidos_grasos_trans_g") a cualquiera de
+    las dos listas y se evalúa automáticamente, sin tocar este código.
     """
     sellos_cfg = perfil.get("sellos_advertencia", {})
     resultados: list[dict] = []
     if sellos_cfg.get("activo", True):
-        resultados += _sellos_por_umbral_json(
-            sellos_cfg.get("umbrales_solidos", []), tabla_100g, critico)
+        umbrales = sellos_cfg.get("umbrales_liquidos") if es_liquido else None
+        if not umbrales:
+            umbrales = sellos_cfg.get("umbrales_solidos", [])
+        resultados += _sellos_por_umbral_json(umbrales, tabla_100g, critico)
     resultados += _destacadores_json(
         perfil.get("descriptores_nutricionales", {}), tabla_100g, tabla_porcion)
     return resultados
@@ -231,6 +239,32 @@ def evaluar_micronutrientes_json(perfil: dict, aportes_100g: dict[str, dict],
     return {"tabla": tabla, "descriptores": descriptores}
 
 
+def nutrientes_ocultos_tabla_json(perfil: dict, tabla_100g: dict[str, float],
+                                  tabla_porcion: dict[str, float]) -> set[str]:
+    """
+    Qué claves de NUTRIENTES deben OCULTARSE de la tabla nutricional impresa
+    según perfil["tabla_nutricional"] — nunca oculta algo que no esté
+    gobernado por una regla (el default siempre es "mostrar"), y
+    `nutrientes_siempre_visibles` siempre gana por encima de cualquier
+    regla. Para CL_RSA, con el umbral real de 3.0 g de grasa/porción, casi
+    cualquier producto real lo supera — por eso no cambia nada hoy en la
+    práctica, solo cuando de verdad hay poca grasa.
+
+    Retorna el set de claves a ocultar (vacío si no hay nada que ocultar)
+    — más simple que devolver "lo que se muestra", porque el llamador ya
+    tiene el orden canónico de NUTRIENTES y solo necesita filtrar.
+    """
+    cfg = perfil.get("tabla_nutricional", {})
+    siempre_visibles = set(cfg.get("nutrientes_siempre_visibles", []))
+    ocultar: set[str] = set()
+    for regla in cfg.get("reglas_condicionales", []):
+        base = tabla_porcion if regla.get("base", "porcion") == "porcion" else tabla_100g
+        valor = base.get(regla["si_campo"], 0.0)
+        if not (valor > regla["mayor_que"]):
+            ocultar.update(regla.get("entonces_mostrar", []))
+    return ocultar - siempre_visibles
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # PERFIL_CL_RSA — Chile, Ley 20.606 / RSA (D.S. 977/1996) / Res. Ex. 427/2010
 #
@@ -265,9 +299,10 @@ def _construir_perfil_cl_rsa() -> dict:
                 "energia_kcal", "proteinas_g", "grasa_total_g", "carbohidratos_disp_g",
                 "azucares_totales_g", "fibra_dietetica_g", "sodio_mg",
             ],
-            # No implementado en el motor todavía (ver nota del módulo): la UI
-            # siempre muestra el desglose completo, no solo cuando se supera
-            # el umbral. Reservado para cuando se condicione la tabla impresa.
+            # Ver normativas.nutrientes_ocultos_tabla_json(): el desglose de
+            # grasas/colesterol solo se oculta cuando grasa_total/porción no
+            # supera este umbral — por eso Chile no pierde nada hoy: casi
+            # todo producto real supera 3g de grasa por porción.
             "reglas_condicionales": [
                 {"si_campo": "grasa_total_g", "base": "porcion", "mayor_que": 3.0,
                  "entonces_mostrar": ["grasa_saturada_g", "grasa_monoinsaturada_g",

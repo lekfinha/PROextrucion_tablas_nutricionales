@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
@@ -60,6 +60,8 @@ class NormativaMixin:
         tree_norm.pack(fill="y", expand=True)
         self._boton(frame_lista, "⎘ Clonar normativa activa...",
                    self._ctx_clonar_normativa_activa, ancho=28).pack(pady=(8, 0))
+        self._boton(frame_lista, "📥 Importar JSON...",
+                   lambda: self._importar_normativa_json(_on_recargar), ancho=28).pack(pady=(4, 0))
 
         # ── Columna derecha: editor de la normativa seleccionada ───────────
         frame_editor = tk.Frame(cuerpo, bg=COLOR_BG)
@@ -105,6 +107,110 @@ class NormativaMixin:
         _on_recargar(normativa_id)
 
     # ══════════════════════════════════════════════════════════════════════════
+    # Exportar / Importar perfil (.json) — el archivo trae codigo/nombre/
+    # pais/descripcion junto al configuracion_json, para que sea
+    # autocontenido (crear una normativa nueva a partir de él no depende de
+    # ninguna otra fila de la base).
+    # ══════════════════════════════════════════════════════════════════════════
+
+    def _exportar_normativa_json(self, normativa_id: int) -> None:
+        with Session(engine) as s:
+            n = s.get(Normativa, normativa_id)
+            if n is None:
+                return
+            try:
+                perfil = json.loads(n.configuracion_json)
+            except json.JSONDecodeError:
+                messagebox.showerror(
+                    "Error", "El configuracion_json guardado no es JSON válido.")
+                return
+            datos_exportar = {"codigo": n.codigo, "nombre": n.nombre, "pais": n.pais,
+                              "descripcion": n.descripcion, "configuracion_json": perfil}
+
+        ruta = filedialog.asksaveasfilename(
+            defaultextension=".json", filetypes=[("JSON", "*.json")],
+            initialfile=f"{datos_exportar['codigo']}.json")
+        if not ruta:
+            return
+        try:
+            with open(ruta, "w", encoding="utf-8") as f:
+                json.dump(datos_exportar, f, indent=2, ensure_ascii=False)
+        except OSError as exc:
+            messagebox.showerror("Error al exportar", str(exc))
+            return
+        messagebox.showinfo("✅ Exportado", f"Normativa exportada a:\n{ruta}")
+
+    def _importar_normativa_json(self, on_creada) -> None:
+        """
+        `on_creada(nueva_id)`: callback para refrescar la pantalla que
+        llama (la lista + el editor de mostrar_gestor_normativas), igual
+        que _on_recargar.
+        """
+        ruta = filedialog.askopenfilename(filetypes=[("JSON", "*.json")])
+        if not ruta:
+            return
+        try:
+            with open(ruta, "r", encoding="utf-8") as f:
+                datos = json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            messagebox.showerror("Error al importar", f"No se pudo leer el archivo:\n{exc}")
+            return
+        if not isinstance(datos, dict) or "configuracion_json" not in datos:
+            messagebox.showerror(
+                "Error al importar",
+                "El archivo no tiene el formato esperado — falta la clave "
+                "'configuracion_json' (¿es una exportación de este sistema?).")
+            return
+
+        cfg = datos["configuracion_json"]
+        texto_cfg = json.dumps(cfg) if isinstance(cfg, dict) else str(cfg)
+        try:
+            perfil_validado = normativa_service.validar_configuracion_json(texto_cfg)
+        except ValueError as exc:
+            messagebox.showerror("Perfil inválido", str(exc))
+            return
+
+        meta = perfil_validado.get("metadata", {})
+        codigo_sugerido = str(datos.get("codigo") or meta.get("codigo") or "").strip()
+        nombre_sugerido = str(datos.get("nombre") or meta.get("nombre") or "").strip()
+        pais_sugerido = str(datos.get("pais") or meta.get("pais") or "").strip()
+        descripcion = datos.get("descripcion")
+
+        with Session(engine) as s:
+            colisiona = (s.query(Normativa).filter_by(codigo=codigo_sugerido).first()
+                        is not None) if codigo_sugerido else False
+        if colisiona:
+            codigo_sugerido = f"{codigo_sugerido}_IMPORT"
+            messagebox.showwarning(
+                "Código en uso",
+                f"Ya existe una normativa con el código '{datos.get('codigo')}' — "
+                "ajusta el código antes de importar.")
+
+        confirmados = self._dialogo_datos_normativa(
+            titulo="Importar normativa", texto_boton="📥 Importar",
+            codigo_sugerido=codigo_sugerido, nombre_sugerido=nombre_sugerido,
+            pais_sugerido=pais_sugerido)
+        if confirmados is None:
+            return
+        codigo, nombre, pais = confirmados
+
+        try:
+            with Session(engine) as s:
+                nueva = Normativa(codigo=codigo, nombre=nombre, pais=pais,
+                                  descripcion=descripcion,
+                                  configuracion_json=json.dumps(perfil_validado,
+                                                               ensure_ascii=False),
+                                  es_activa=False, es_sistema=False)
+                s.add(nueva)
+                s.commit()
+                nueva_id = nueva.id
+        except IntegrityError:
+            messagebox.showerror("Duplicado", "Ya existe una normativa con ese código.")
+            return
+        messagebox.showinfo("✅ Importada", f"Normativa '{nombre}' importada correctamente.")
+        on_creada(nueva_id)
+
+    # ══════════════════════════════════════════════════════════════════════════
     # Editor dual de una normativa — reconstruye frame_editor desde cero cada
     # vez que cambia la selección (más simple y robusto que mutar widgets
     # sueltos, y el formulario no es tan grande como para que se note).
@@ -146,6 +252,9 @@ class NormativaMixin:
                        color_bg=COLOR_PELIGRO, color_fg="white", ancho=14).pack(side="right", padx=(6, 0))
         self._boton(barra, "⎘ Clonar", lambda: self._ctx_clonar_normativa(normativa_id),
                    ancho=14).pack(side="right")
+        self._boton(barra, "📤 Exportar JSON",
+                   lambda: self._exportar_normativa_json(normativa_id),
+                   ancho=16).pack(side="right", padx=(6, 0))
 
         if solo_lectura:
             banner = tk.Frame(frame_editor, bg="#FFF3E0")

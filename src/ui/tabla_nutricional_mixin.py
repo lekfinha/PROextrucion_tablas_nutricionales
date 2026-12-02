@@ -16,7 +16,8 @@ from src.models.producto import Producto, NUTRIENTES, ETIQUETAS_NUTRIENTES
 from src.models.configuracion import ConfiguracionGlobal
 from src.models.normativa import Normativa
 from src.normativas import (validar_alimento_infantil, validar_certificaciones_planta,
-                           calcular_sellos_json, evaluar_micronutrientes_json)
+                           calcular_sellos_json, evaluar_micronutrientes_json,
+                           nutrientes_ocultos_tabla_json)
 from src.etiquetado import (consolidar_etiquetado, DECLARABLES, REQUERIMIENTOS,
                             TIPO_ALERGENO, TIPO_COLORANTE, TIPO_EDULCORANTE,
                             TIPO_POLIALCOHOL, TIPO_ADVERTENCIA, TIPO_TRAZA)
@@ -382,8 +383,10 @@ class TablaNutricionalMixin:
                     n = s.get(Normativa, normativa_id)
                     if n is not None:
                         perfil = json.loads(n.configuracion_json)
+                es_liquido = False
                 if prod_id is not None:
                     p = s.get(Producto, prod_id, options=self._selectinload_completo())
+                    es_liquido = p.densidad is not None
                     cfg = s.get(ConfiguracionGlobal, 1)
                     ficha_r = consolidar_etiquetado(
                         p, texto_trazas_planta=cfg.texto_trazas_planta if cfg else None,
@@ -403,10 +406,13 @@ class TablaNutricionalMixin:
                     ficha_r, micros_r, descs_r = ficha, micronutrientes, descriptores
                 infantil_r = (validar_alimento_infantil(tabla_100g, ficha_r, perfil=perfil)
                              if tipo_alimento == "infantil" else [])
-                sellos_r = (calcular_sellos_json(perfil, tabla_100g, tabla_porcion, critico)
+                sellos_r = (calcular_sellos_json(perfil, tabla_100g, tabla_porcion, critico,
+                                                es_liquido=es_liquido)
                            if perfil is not None else [])
+                ocultos_r = (nutrientes_ocultos_tabla_json(perfil, tabla_100g, tabla_porcion)
+                            if perfil is not None else set())
             return {"ficha": ficha_r, "micros": micros_r, "descs": descs_r,
-                   "infantil": infantil_r, "sellos": sellos_r}
+                   "infantil": infantil_r, "sellos": sellos_r, "ocultos": ocultos_r}
 
         def _dibujar_cuerpo(normativa_id):
             for w in cuerpo.winfo_children():
@@ -470,6 +476,8 @@ class TablaNutricionalMixin:
             tree.pack(fill="x", expand=True)
 
             for key in NUTRIENTES:
+                if key in datos["ocultos"]:
+                    continue
                 label = ETIQUETAS_NUTRIENTES.get(key, key)
                 v100 = tabla_100g.get(key, 0.0)
                 vpor = tabla_porcion.get(key, 0.0)

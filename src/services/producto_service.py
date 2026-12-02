@@ -42,8 +42,9 @@ def crear_o_actualizar_producto(session, modo: str, prod_id: int | None, campos:
     `modo`: "crear" o "editar". `campos`: el dict de _prod_leer_formulario()
     (nombre, descripcion, humedad_final, critico, es_vendible, tipo_alimento,
     categoria_id, porcion_g, gramaje_g, vida_util_dias_override,
-    normativa_id). `normativa_id=None` significa "usa la normativa global
-    activa", no "sin normativa" (ver Producto.normativa_id).
+    normativa_id, densidad). `normativa_id=None` significa "usa la
+    normativa global activa", no "sin normativa" (ver Producto.normativa_id).
+    `densidad=None` significa "sólido" (ver Producto.densidad).
 
     Reemplaza la receta/costos vigentes de `p` por `receta`/`costos`. No
     hace commit ni flush final — el llamador decide cuándo (para poder
@@ -57,7 +58,8 @@ def crear_o_actualizar_producto(session, modo: str, prod_id: int | None, campos:
                     vida_util_dias_override=campos["vida_util_dias_override"],
                     tipo_alimento=campos["tipo_alimento"],
                     categoria_id=campos["categoria_id"],
-                    normativa_id=campos.get("normativa_id"), es_borrador=es_borrador)
+                    normativa_id=campos.get("normativa_id"),
+                    densidad=campos.get("densidad"), es_borrador=es_borrador)
         session.add(p)
         session.flush()
         p.familia_id = p.id   # nace como v1 de su propia familia
@@ -76,6 +78,7 @@ def crear_o_actualizar_producto(session, modo: str, prod_id: int | None, campos:
         p.tipo_alimento = campos["tipo_alimento"]
         p.categoria_id = campos["categoria_id"]
         p.normativa_id = campos.get("normativa_id")
+        p.densidad = campos.get("densidad")
         p.es_borrador = es_borrador
         p.receta_ingredientes = []
         p.receta_productos = []
@@ -166,6 +169,7 @@ def guardar_como_nueva_version(session, prod_id: int, campos: dict, receta: list
     nueva.tipo_alimento = campos["tipo_alimento"]
     nueva.categoria_id = campos["categoria_id"]
     nueva.normativa_id = campos.get("normativa_id")
+    nueva.densidad = campos.get("densidad")
     nueva.nombre = f"{campos['nombre']} — {nueva.etiqueta_version}"
     return nueva
 

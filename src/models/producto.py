@@ -353,6 +353,15 @@ class Producto(Base):
     # Humedad final post-proceso como fracción (ej: 0.03 = 3%)
     humedad_final: Mapped[float] = mapped_column(Float, default=0.0)
 
+    # g/ml — None (el default de todo producto existente) significa "sólido":
+    # los sellos de advertencia se evalúan por 100g (sellos_advertencia.
+    # umbrales_solidos). Un valor no-None marca el producto como líquido —
+    # se evalúa por 100ml contra umbrales_liquidos (ver
+    # src.normativas.calcular_sellos_json). No es una conversión de unidades
+    # en los cálculos nutricionales (esos siguen siendo siempre por 100g);
+    # es solo la señal de qué tabla de umbrales usar.
+    densidad: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
+
     # Riesgo de contaminación cruzada propio del proceso o la línea donde se
     # elabora este nodo. Sube hasta la raíz igual que el de los ingredientes.
     trazas: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)

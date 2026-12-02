@@ -497,12 +497,21 @@ class ExploradorMixin:
         if self._categoria_eliminar(cat_id):
             self._poblar_arbol_preservando_expansion()
 
-    def _dialogo_clonar_normativa(self, pais_sugerido: str = "") -> tuple[str, str, str] | None:
-        """Modal compacto para pedir código/nombre/país de la normativa
-        clonada — simpledialog solo pide un campo a la vez, y aquí hacen
-        falta tres. Retorna (codigo, nombre, pais) o None si se cancela."""
+    def _dialogo_datos_normativa(self, titulo: str = "Clonar normativa",
+                                 texto_boton: str = "⎘ Clonar",
+                                 codigo_sugerido: str = "", nombre_sugerido: str = "",
+                                 pais_sugerido: str = "") -> tuple[str, str, str] | None:
+        """
+        Modal compacto para pedir/confirmar código/nombre/país de una
+        normativa — simpledialog solo pide un campo a la vez, y aquí hacen
+        falta tres. Lo usan tanto "Clonar" (los tres campos sugeridos
+        vacíos salvo el país) como "Importar JSON" (los tres ya vienen
+        sugeridos desde el archivo, por si hay que ajustarlos para evitar
+        un código duplicado). Retorna (codigo, nombre, pais) o None si se
+        cancela.
+        """
         ventana = tk.Toplevel(self)
-        ventana.title("Clonar normativa")
+        ventana.title(titulo)
         ventana.config(bg=COLOR_BG)
         ventana.transient(self)
         ventana.wait_visibility()
@@ -510,13 +519,15 @@ class ExploradorMixin:
         ventana.geometry("420x220")
 
         campos = {}
-        for clave, etiqueta, ejemplo in (
-                ("codigo", "Código único:", "ej. MX_NOM051"),
-                ("nombre", "Nombre:", "ej. México - NOM-051"),
-                ("pais", "País:", pais_sugerido or "ej. México")):
+        for clave, etiqueta, sugerido in (
+                ("codigo", "Código único:", codigo_sugerido),
+                ("nombre", "Nombre:", nombre_sugerido),
+                ("pais", "País:", pais_sugerido)):
             tk.Label(ventana, text=etiqueta, font=FONT_NORMAL, bg=COLOR_BG).pack(
                 anchor="w", padx=15, pady=(10, 0))
             e = tk.Entry(ventana, font=FONT_NORMAL, relief="solid", bd=1)
+            if sugerido:
+                e.insert(0, sugerido)
             e.pack(fill="x", padx=15)
             campos[clave] = e
         campos["codigo"].focus_set()
@@ -536,14 +547,14 @@ class ExploradorMixin:
         fila = tk.Frame(ventana, bg=COLOR_BG)
         fila.pack(pady=16)
         self._boton(fila, "Cancelar", ventana.destroy, ancho=12).pack(side="left", padx=4)
-        self._boton(fila, "⎘ Clonar", _confirmar, color_bg=COLOR_ACENTO,
+        self._boton(fila, texto_boton, _confirmar, color_bg=COLOR_ACENTO,
                     color_fg="white", ancho=14).pack(side="left", padx=4)
 
         self.wait_window(ventana)
         return resultado["valor"]
 
     def _clonar_normativa_con_dialogo(self, origen_id: int, pais_sugerido: str = "") -> None:
-        datos = self._dialogo_clonar_normativa(pais_sugerido)
+        datos = self._dialogo_datos_normativa(pais_sugerido=pais_sugerido)
         if datos is None:
             return
         codigo, nombre, pais = datos

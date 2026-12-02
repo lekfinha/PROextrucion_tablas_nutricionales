@@ -264,6 +264,11 @@ class LineaIngrediente:
         if perfil is not None:
             cfg_negrita.update(
                 perfil.get("ingredientes_y_aditivos", {}).get("destacar_negrita", {}))
+            # alergenos.destacar_en_lista_ingredientes es la misma idea
+            # contada desde el bloque de alérgenos — cualquiera de los dos
+            # en true basta (ver nota en normativas.PERFIL_CL_RSA).
+            if perfil.get("alergenos", {}).get("destacar_en_lista_ingredientes"):
+                cfg_negrita["alergenos"] = True
         texto = self.nombre
         # Gluten y sus cereales de origen se anotan como UNA sola etiqueta
         # ("Gluten" o "Gluten (Avena)"), nunca como entradas sueltas
@@ -383,8 +388,21 @@ class FichaEtiquetado:
         return f"Contiene {etiqueta}: {', '.join(nombres)}."
 
     def texto_trazas(self) -> str:
-        """Advertencias de contaminación cruzada, en un solo párrafo."""
-        return " ".join(self.trazas_advertencias)
+        """
+        Advertencias de contaminación cruzada, en un solo párrafo. Con
+        perfil=None (default) es exactamente el texto libre de siempre, sin
+        ningún prefijo automático. Con un perfil, se le antepone
+        alergenos.prefijo_trazas — salvo que el texto ya empiece con algo
+        parecido (ConfiguracionGlobal.texto_trazas_planta es libre: si
+        alguien ya escribió "Puede contener trazas de maní", no se duplica).
+        """
+        texto = " ".join(self.trazas_advertencias)
+        if not texto or self.perfil is None:
+            return texto
+        prefijo = self.perfil.get("alergenos", {}).get("prefijo_trazas")
+        if prefijo and not texto.lower().startswith(prefijo.lower()):
+            return f"{prefijo} {texto}"
+        return texto
 
 
 def consolidar_etiquetado(
