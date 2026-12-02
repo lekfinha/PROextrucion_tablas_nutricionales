@@ -268,6 +268,38 @@ def asegurar_tipos_cambio() -> list[str]:
     return creadas
 
 
+def asegurar_normativa_cl_rsa() -> bool:
+    """
+    Crea la normativa "CL_RSA" (Chile — RSA/Ley 20.606) si no existe —
+    requiere que la tabla ya exista (create_all corrido antes). Nace
+    es_activa=True (normativa global por defecto — hoy es la única) y
+    es_sistema=True (perfil base, protegido de borrado accidental en la
+    futura UI de gestión). Idempotente: si ya existe no la toca, para no
+    pisar una configuracion_json que alguien haya editado a mano. Retorna
+    True si tuvo que crearla.
+    """
+    import json
+    from src.models.normativa import Normativa
+    from src.normativas import PERFIL_CL_RSA
+
+    with Session(engine) as s:
+        if s.query(Normativa).filter_by(codigo="CL_RSA").first() is not None:
+            return False
+        s.add(Normativa(
+            codigo="CL_RSA",
+            nombre=PERFIL_CL_RSA["metadata"]["nombre"],
+            pais=PERFIL_CL_RSA["metadata"]["pais"],
+            descripcion=("Sellos de advertencia, destacadores (Art. 120), DDR de "
+                        "micronutrientes, alérgenos/aditivos y reglas infantiles "
+                        "vigentes en Chile (D.S. 977/1996, Ley 20.606, Res. Ex. 427/2010)."),
+            configuracion_json=json.dumps(PERFIL_CL_RSA, ensure_ascii=False),
+            es_activa=True,
+            es_sistema=True,
+        ))
+        s.commit()
+    return True
+
+
 def asegurar_configuracion_global() -> bool:
     """
     Crea el registro único (id=1) de ConfiguracionGlobal si todavía no

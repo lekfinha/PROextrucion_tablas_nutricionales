@@ -14,6 +14,7 @@ from src.models.ingrediente import Ingrediente
 from src.models.producto import Producto, RecetaIngrediente, RecetaProducto
 from src.models import micronutriente  # noqa: F401  (registra los mappers)
 from src.models import categoria  # noqa: F401  (registra los mappers)
+from src.models import normativa  # noqa: F401  (registra los mappers)
 from src.etiquetado import (consolidar_etiquetado, TIPO_ALERGENO,
                             TIPO_COLORANTE, TIPO_EDULCORANTE, TIPO_POLIALCOHOL,
                             TIPO_ADVERTENCIA, TIPO_TRAZA, LEYENDA_FENILALANINA,

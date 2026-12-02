@@ -17,6 +17,7 @@ from src.models.producto import (Producto, RecetaIngrediente, RecetaProducto,
                                   CostoOperativo, CicloBomError)
 from src.models import micronutriente  # noqa: F401  (registra los mappers)
 from src.models import categoria  # noqa: F401  (registra los mappers)
+from src.models import normativa  # noqa: F401  (registra los mappers)
 
 
 def _engine():

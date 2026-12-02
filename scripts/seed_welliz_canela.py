@@ -24,6 +24,7 @@ from src.models.micronutriente import (
     ProductoMicronutriente,
     DDR_RSA_CHILE,
 )
+from src.models import normativa  # noqa: F401  (registra los mappers)
 
 # Asegurar que todas las tablas existan
 Base.metadata.create_all(engine)
