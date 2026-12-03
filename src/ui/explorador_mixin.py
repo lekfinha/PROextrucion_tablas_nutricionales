@@ -7,13 +7,16 @@ de un mismo árbol, con buscador en vivo y eliminación protegida.
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 
 from src.database import engine
 from src.models.ingrediente import Ingrediente
 from src.models.producto import Producto, RecetaIngrediente
 from src.models.categoria import Categoria
+from src.models.normativa import Normativa
+from src.services import normativa_service
 from src.ui.ayuda import AyudaContextual
-from src.ui.estilos import COLOR_BG, FONT_NORMAL
+from src.ui.estilos import COLOR_BG, COLOR_ACENTO, FONT_NORMAL
 
 
 class ExploradorMixin:
@@ -127,8 +130,18 @@ class ExploradorMixin:
         self._registrar_subcarpetas_categoria(
             tree, nodo_borradores, "categoria_producto_borrador", nombre_a_id_categoria)
 
-        nodo_norm = tree.insert("", "end", text="📋 Normativas")
+        nodo_norm = tree.insert("", "end", text="📋 Normativas", open=bool(f))
         self._tree_nodos[nodo_norm] = ("normativas", None)
+        with Session(engine) as s:
+            for n in s.query(Normativa).order_by(Normativa.pais, Normativa.nombre).all():
+                if f and f not in n.nombre.lower() and f not in n.pais.lower():
+                    continue
+                iid = tree.insert(nodo_norm, "end", text=self._etiqueta_normativa(n))
+                self._tree_nodos[iid] = ("normativa", n.id)
+
+    def _etiqueta_normativa(self, n: "Normativa") -> str:
+        base = f"{n.pais} - {n.nombre}"
+        return f"★ {base} (Activa)" if n.es_activa else base
 
     def _registrar_subcarpetas_categoria(self, tree, nodo_padre, kind_prefix,
                                          nombre_a_id: dict[str, int | None]) -> None:
@@ -203,10 +216,18 @@ class ExploradorMixin:
         self._poblar_arbol_preservando_expansion()
 
     def _on_seleccion_arbol(self, event=None):
-        """Solo guarda qué quedó seleccionado — el botón Eliminar lo usa."""
+        """
+        Guarda qué quedó seleccionado — el botón Eliminar lo usa. Para
+        Normativas (la carpeta raíz o una normativa puntual) navega de una
+        vez con un solo clic: a diferencia de Ingredientes/Productos, no
+        hay nada más que hacer sobre ese nodo salvo abrir su gestión.
+        """
         sel = self._tree_explorador.selection()
         self._seleccion_actual = (self._tree_nodos.get(sel[0], ("carpeta", None))
                                   if sel else None)
+        if self._seleccion_actual and self._seleccion_actual[0] in ("normativas", "normativa"):
+            kind, id_ = self._seleccion_actual
+            self.mostrar_gestor_normativas(id_ if kind == "normativa" else None)
 
     def _on_abrir_arbol(self, event=None):
         """Doble clic / Enter sobre un ítem: abre su vista de detalle."""
@@ -218,8 +239,8 @@ class ExploradorMixin:
             self.mostrar_detalle_ingrediente(id_)
         elif kind == "producto":
             self.mostrar_detalle_producto(id_)
-        elif kind == "normativas":
-            self.mostrar_vista_normativas_vacia()
+        elif kind in ("normativas", "normativa"):
+            self.mostrar_gestor_normativas(id_ if kind == "normativa" else None)
 
     def _eliminar_seleccionado(self):
         """
@@ -398,8 +419,40 @@ class ExploradorMixin:
             menu.add_command(label="📁 Administrar Categorías...",
                              command=self._abrir_gestor_categorias_desde_arbol)
 
+        elif kind == "normativas":
+            # Sin una normativa puntual bajo el cursor, "Establecer activa"/
+            # "Eliminar" no tienen sobre qué actuar — clonar sí: parte de
+            # la activa por defecto, como punto de partida razonable.
+            menu.add_command(label="⎘ Clonar normativa activa...",
+                             command=self._ctx_clonar_normativa_activa)
+            menu.add_separator()
+            menu.add_command(label="⚙️ Administrar Normativas",
+                             command=lambda: self.mostrar_gestor_normativas(None))
+
+        elif kind == "normativa":
+            norm_id = payload
+            with Session(engine) as s:
+                n = s.get(Normativa, norm_id)
+                es_sistema = n.es_sistema if n else False
+                es_activa = n.es_activa if n else False
+            menu.add_command(label="⎘ Clonar normativa",
+                             command=lambda: self._ctx_clonar_normativa(norm_id))
+            if not es_activa:
+                menu.add_command(
+                    label="★ Establecer como activa global",
+                    command=lambda: self._ctx_activar_normativa(norm_id)
+                    and self._poblar_arbol_preservando_expansion())
+            menu.add_separator()
+            if not es_sistema:
+                menu.add_command(
+                    label="🗑️ Eliminar",
+                    command=lambda: self._ctx_eliminar_normativa(norm_id)
+                    and self._poblar_arbol_preservando_expansion())
+            menu.add_command(label="⚙️ Administrar Normativas",
+                             command=lambda: self.mostrar_gestor_normativas(norm_id))
+
         else:
-            return   # "normativas" u otro nodo sin acciones propias
+            return   # nodo sin menú contextual propio (p.ej. "carpeta" genérica)
 
         try:
             menu.tk_popup(event.x_root, event.y_root)
@@ -443,6 +496,137 @@ class ExploradorMixin:
     def _ctx_eliminar_categoria(self, cat_id: int):
         if self._categoria_eliminar(cat_id):
             self._poblar_arbol_preservando_expansion()
+
+    def _dialogo_datos_normativa(self, titulo: str = "Clonar normativa",
+                                 texto_boton: str = "⎘ Clonar",
+                                 codigo_sugerido: str = "", nombre_sugerido: str = "",
+                                 pais_sugerido: str = "") -> tuple[str, str, str] | None:
+        """
+        Modal compacto para pedir/confirmar código/nombre/país de una
+        normativa — simpledialog solo pide un campo a la vez, y aquí hacen
+        falta tres. Lo usan tanto "Clonar" (los tres campos sugeridos
+        vacíos salvo el país) como "Importar JSON" (los tres ya vienen
+        sugeridos desde el archivo, por si hay que ajustarlos para evitar
+        un código duplicado). Retorna (codigo, nombre, pais) o None si se
+        cancela.
+        """
+        ventana = tk.Toplevel(self)
+        ventana.title(titulo)
+        ventana.config(bg=COLOR_BG)
+        ventana.transient(self)
+        ventana.wait_visibility()
+        ventana.grab_set()
+        ventana.geometry("420x220")
+
+        campos = {}
+        for clave, etiqueta, sugerido in (
+                ("codigo", "Código único:", codigo_sugerido),
+                ("nombre", "Nombre:", nombre_sugerido),
+                ("pais", "País:", pais_sugerido)):
+            tk.Label(ventana, text=etiqueta, font=FONT_NORMAL, bg=COLOR_BG).pack(
+                anchor="w", padx=15, pady=(10, 0))
+            e = tk.Entry(ventana, font=FONT_NORMAL, relief="solid", bd=1)
+            if sugerido:
+                e.insert(0, sugerido)
+            e.pack(fill="x", padx=15)
+            campos[clave] = e
+        campos["codigo"].focus_set()
+
+        resultado: dict[str, tuple[str, str, str] | None] = {"valor": None}
+
+        def _confirmar():
+            valores = {k: e.get().strip() for k, e in campos.items()}
+            if not all(valores.values()):
+                messagebox.showerror("Error de validación",
+                                     "Código, nombre y país no pueden quedar vacíos.",
+                                     parent=ventana)
+                return
+            resultado["valor"] = (valores["codigo"], valores["nombre"], valores["pais"])
+            ventana.destroy()
+
+        fila = tk.Frame(ventana, bg=COLOR_BG)
+        fila.pack(pady=16)
+        self._boton(fila, "Cancelar", ventana.destroy, ancho=12).pack(side="left", padx=4)
+        self._boton(fila, texto_boton, _confirmar, color_bg=COLOR_ACENTO,
+                    color_fg="white", ancho=14).pack(side="left", padx=4)
+
+        self.wait_window(ventana)
+        return resultado["valor"]
+
+    def _clonar_normativa_con_dialogo(self, origen_id: int, pais_sugerido: str = "") -> None:
+        datos = self._dialogo_datos_normativa(pais_sugerido=pais_sugerido)
+        if datos is None:
+            return
+        codigo, nombre, pais = datos
+        try:
+            with Session(engine) as s:
+                nueva = normativa_service.clonar_normativa(s, origen_id, codigo, nombre, pais)
+                s.commit()
+                nueva_id = nueva.id
+        except ValueError as exc:
+            messagebox.showerror("Error", str(exc))
+            return
+        except IntegrityError:
+            messagebox.showerror("Duplicado", "Ya existe una normativa con ese código.")
+            return
+        messagebox.showinfo("✅ Clonada", f"Normativa '{nombre}' creada a partir de la seleccionada.")
+        self.mostrar_gestor_normativas(nueva_id)
+
+    def _ctx_clonar_normativa_activa(self) -> None:
+        with Session(engine) as s:
+            activa = s.query(Normativa).filter_by(es_activa=True).first()
+            if activa is None:
+                messagebox.showinfo("Clonar", "No hay ninguna normativa activa para clonar.")
+                return
+            origen_id, pais = activa.id, activa.pais
+        self._clonar_normativa_con_dialogo(origen_id, pais)
+
+    def _ctx_clonar_normativa(self, normativa_id: int) -> None:
+        with Session(engine) as s:
+            n = s.get(Normativa, normativa_id)
+            if n is None:
+                return
+            pais = n.pais
+        self._clonar_normativa_con_dialogo(normativa_id, pais)
+
+    def _ctx_activar_normativa(self, normativa_id: int) -> bool:
+        """
+        Solo la operación + el error — a propósito no refresca ninguna
+        pantalla: se usa tanto desde el árbol del explorador (que refresca
+        con _poblar_arbol_preservando_expansion) como desde el editor de
+        Normativas (que refresca con on_recargar); cada llamador decide.
+        Retorna True si se aplicó.
+        """
+        try:
+            with Session(engine) as s:
+                normativa_service.establecer_activa(s, normativa_id)
+                s.commit()
+        except ValueError as exc:
+            messagebox.showerror("Error", str(exc))
+            return False
+        return True
+
+    def _ctx_eliminar_normativa(self, normativa_id: int) -> bool:
+        """Misma idea que _ctx_activar_normativa: ni refresca ni navega,
+        solo confirma + ejecuta. Retorna True si se eliminó."""
+        with Session(engine) as s:
+            n = s.get(Normativa, normativa_id)
+            if n is None:
+                return False
+            nombre = n.nombre
+        if not messagebox.askyesno(
+                "Confirmar eliminación",
+                f"¿Eliminar la normativa '{nombre}'?\n\nLos productos que la tengan asignada "
+                "volverán a usar la normativa global activa. Esta acción es irreversible."):
+            return False
+        try:
+            with Session(engine) as s:
+                normativa_service.eliminar_normativa(s, normativa_id)
+                s.commit()
+        except ValueError as exc:
+            messagebox.showerror("Error", str(exc))
+            return False
+        return True
 
     def _nombre_categoria_de(self, tipo: str, id_: int) -> str | None:
         """Nombre de la categoría de un Ingrediente/Producto ya guardado, o

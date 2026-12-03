@@ -3,13 +3,14 @@ from src.database import (engine, Base, migrar_columnas_faltantes,
                           asegurar_familia_version, migrar_vida_util_a_dias,
                           asegurar_configuracion_global, asegurar_gluten_desde_cereales,
                           asegurar_fabricante_generico, migrar_fichas_a_documentos,
-                          asegurar_tipos_cambio)
+                          asegurar_tipos_cambio, asegurar_normativa_cl_rsa)
 
 # Importar TODOS los modelos para que Base.metadata los registre
 # y create_all() cree sus tablas en data/nutricion.db
 from src.models.ingrediente import Ingrediente, IngredienteDocumento  # noqa: F401
 from src.models.empaque import Empaque                            # noqa: F401
 from src.models.tipo_cambio import TipoCambio                     # noqa: F401
+from src.models.normativa import Normativa                        # noqa: F401
 from src.models.producto import (                                 # noqa: F401
     Producto,
     RecetaIngrediente,
@@ -54,6 +55,8 @@ def inicializar_sistema():
     if creadas_tc:
         print("Tipos de cambio inicializados (placeholder, editar tasa real):",
               ", ".join(creadas_tc))
+    if asegurar_normativa_cl_rsa():
+        print("Normativa CL_RSA (Chile) creada y activada.")
     n_gluten = asegurar_gluten_desde_cereales()
     if n_gluten:
         print(f"Ingredientes con cereal marcado sin su alérgeno Gluten corregidos: {n_gluten}")

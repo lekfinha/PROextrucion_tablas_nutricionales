@@ -5,6 +5,7 @@ requerimientos, certificaciones), copiar al portapapeles, el desglose de
 vida útil en cascada, y el placeholder de Normativas.
 """
 
+import json
 import re
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -13,8 +14,10 @@ from sqlalchemy.orm import Session
 from src.database import engine
 from src.models.producto import Producto, NUTRIENTES, ETIQUETAS_NUTRIENTES
 from src.models.configuracion import ConfiguracionGlobal
-from src.normativas import (calcular_sellos, listar_normativas, validar_alimento_infantil,
-                           validar_certificaciones_planta)
+from src.models.normativa import Normativa
+from src.normativas import (validar_alimento_infantil, validar_certificaciones_planta,
+                           calcular_sellos_json, evaluar_micronutrientes_json,
+                           nutrientes_ocultos_tabla_json)
 from src.etiquetado import (consolidar_etiquetado, DECLARABLES, REQUERIMIENTOS,
                             TIPO_ALERGENO, TIPO_COLORANTE, TIPO_EDULCORANTE,
                             TIPO_POLIALCOHOL, TIPO_ADVERTENCIA, TIPO_TRAZA)
@@ -349,142 +352,225 @@ class TablaNutricionalMixin:
         outer, cuerpo, _ = self._crear_scroll_frame(top)
         outer.pack(fill="both", expand=True)
 
-        # ── Información de proceso (humedad separada) ──
-        info_proceso = (f"Humedad: {humedad_final_pct:.2f}%  |  "
-                        f"Concentración: {merma_pct:.4f}%  |  Factor: ×{factor:.5f}")
-        tk.Label(cuerpo, text=info_proceso, font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#555555").pack()
+        prod_id = caducidad_info["prod_id"] if caducidad_info else None
 
-        crit_txt = "Sí" if critico else "No"
-        if critico != critico_auto:
-            crit_txt += f"  ⚠️ (auto-detección sugiere {'Sí' if critico_auto else 'No'})"
-        info_negocio = f"Crítico: {crit_txt}  |  Costo final: ${costo_kg:,.2f} /kg"
-        tk.Label(cuerpo, text=info_negocio, font=FONT_PEQUEÑA, bg=COLOR_BG, fg="#555555").pack()
+        # ── Normativas disponibles + cuál corresponde mostrar al abrir ──────
+        # (la asignada al producto si tiene una propia; si no, la activa).
+        with Session(engine) as s:
+            normativas_bd = s.query(Normativa).order_by(Normativa.pais, Normativa.nombre).all()
+            normativa_guardada_id = None
+            if prod_id is not None:
+                p0 = s.get(Producto, prod_id)
+                normativa_guardada_id = p0.normativa_id if p0 else None
+            activa = next((n for n in normativas_bd if n.es_activa), None)
+            id_normativa_activa = activa.id if activa else None
+        mapa_id_a_etiqueta = {n.id: self._etiqueta_normativa(n) for n in normativas_bd}
+        mapa_etiqueta_a_id = {v: k for k, v in mapa_id_a_etiqueta.items()}
+        normativa_inicial_id = (normativa_guardada_id if normativa_guardada_id is not None
+                                else id_normativa_activa)
 
-        # ── Validación normativa por tipo de alimento ──
-        if tipo_alimento == "infantil":
-            tk.Frame(cuerpo, bg="#BDBDBD", height=1).pack(fill="x", padx=20, pady=4)
-            frame_inf = tk.Frame(cuerpo, bg=COLOR_BG)
-            frame_inf.pack(fill="x", padx=15, pady=(0, 4))
-            tk.Label(frame_inf,
-                     text="🍼 Validación Normativa — Alimentos Infantiles (D.S. 977/1996, Título XXVIII):",
-                     font=FONT_BOLD, bg=COLOR_BG, fg=COLOR_ACENTO, wraplength=680,
-                     justify="left").pack(anchor="w")
-            for chk in validar_alimento_infantil(tabla_100g, ficha):
-                color = COLOR_PELIGRO if chk["nivel"] == "alerta" else COLOR_EXITO
-                icono = "⚠️" if chk["nivel"] == "alerta" else "✓"
-                tk.Label(frame_inf, text=f"  {icono} {chk['mensaje']}", font=FONT_NORMAL,
-                         bg=COLOR_BG, fg=color, wraplength=680,
+        def _recalcular_segun_normativa(normativa_id):
+            """
+            Todo lo que depende de la normativa elegida: la ficha de
+            etiquetado (negritas/leyendas/prefijos), micronutrientes/DDR,
+            descriptores y sellos. tabla_100g/tabla_porcion/costo/etc. NO
+            dependen de la normativa, así que se siguen usando los que ya
+            llegaron calculados — solo esto se recalcula.
+            """
+            with Session(engine) as s:
+                perfil = None
+                if normativa_id is not None:
+                    n = s.get(Normativa, normativa_id)
+                    if n is not None:
+                        perfil = json.loads(n.configuracion_json)
+                es_liquido = False
+                if prod_id is not None:
+                    p = s.get(Producto, prod_id, options=self._selectinload_completo())
+                    es_liquido = p.densidad is not None
+                    cfg = s.get(ConfiguracionGlobal, 1)
+                    ficha_r = consolidar_etiquetado(
+                        p, texto_trazas_planta=cfg.texto_trazas_planta if cfg else None,
+                        perfil=perfil)
+                    aportes = {reg["micro"].nombre: reg
+                              for reg in p.micronutrientes_efectivos_100g().values()}
+                    if perfil is not None:
+                        resultado = evaluar_micronutrientes_json(perfil, aportes, p.porcion_g)
+                        micros_r, descs_r = resultado["tabla"], resultado["descriptores"]
+                    else:
+                        micros_r = p.tabla_micronutrientes_filtrada()
+                        descs_r = p.evaluar_descriptores_micronutrientes()
+                else:
+                    # Defensivo: sin prod_id no hay cómo recalcular nada —
+                    # se muestra lo que ya llegó precalculado, sin selector
+                    # en vivo (no debería darse: ambos llamadores lo pasan).
+                    ficha_r, micros_r, descs_r = ficha, micronutrientes, descriptores
+                infantil_r = (validar_alimento_infantil(tabla_100g, ficha_r, perfil=perfil)
+                             if tipo_alimento == "infantil" else [])
+                sellos_r = (calcular_sellos_json(perfil, tabla_100g, tabla_porcion, critico,
+                                                es_liquido=es_liquido)
+                           if perfil is not None else [])
+                ocultos_r = (nutrientes_ocultos_tabla_json(perfil, tabla_100g, tabla_porcion)
+                            if perfil is not None else set())
+            return {"ficha": ficha_r, "micros": micros_r, "descs": descs_r,
+                   "infantil": infantil_r, "sellos": sellos_r, "ocultos": ocultos_r}
+
+        def _dibujar_cuerpo(normativa_id):
+            for w in cuerpo.winfo_children():
+                w.destroy()
+            datos = _recalcular_segun_normativa(normativa_id)
+
+            # ── Información de proceso (humedad separada) ──
+            info_proceso = (f"Humedad: {humedad_final_pct:.2f}%  |  "
+                            f"Concentración: {merma_pct:.4f}%  |  Factor: ×{factor:.5f}")
+            tk.Label(cuerpo, text=info_proceso, font=FONT_PEQUEÑA, bg=COLOR_BG,
+                    fg="#555555").pack()
+
+            crit_txt = "Sí" if critico else "No"
+            if critico != critico_auto:
+                crit_txt += f"  ⚠️ (auto-detección sugiere {'Sí' if critico_auto else 'No'})"
+            info_negocio = f"Crítico: {crit_txt}  |  Costo final: ${costo_kg:,.2f} /kg"
+            tk.Label(cuerpo, text=info_negocio, font=FONT_PEQUEÑA, bg=COLOR_BG,
+                    fg="#555555").pack()
+
+            # ── Validación normativa por tipo de alimento ──
+            if tipo_alimento == "infantil":
+                tk.Frame(cuerpo, bg="#BDBDBD", height=1).pack(fill="x", padx=20, pady=4)
+                frame_inf = tk.Frame(cuerpo, bg=COLOR_BG)
+                frame_inf.pack(fill="x", padx=15, pady=(0, 4))
+                tk.Label(frame_inf,
+                         text="🍼 Validación Normativa — Alimentos Infantiles (D.S. 977/1996, Título XXVIII):",
+                         font=FONT_BOLD, bg=COLOR_BG, fg=COLOR_ACENTO, wraplength=680,
                          justify="left").pack(anchor="w")
-        elif tipo_alimento == "mascotas":
-            tk.Frame(cuerpo, bg="#BDBDBD", height=1).pack(fill="x", padx=20, pady=4)
-            tk.Label(cuerpo,
-                     text="🐾 Validación normativa para alimentación animal: disponible en una versión futura.",
-                     font=FONT_NORMAL, bg=COLOR_BG, fg=COLOR_ACENTO).pack(pady=(2, 4))
+                for chk in datos["infantil"]:
+                    color = COLOR_PELIGRO if chk["nivel"] == "alerta" else COLOR_EXITO
+                    icono = "⚠️" if chk["nivel"] == "alerta" else "✓"
+                    tk.Label(frame_inf, text=f"  {icono} {chk['mensaje']}", font=FONT_NORMAL,
+                             bg=COLOR_BG, fg=color, wraplength=680,
+                             justify="left").pack(anchor="w")
+            elif tipo_alimento == "mascotas":
+                tk.Frame(cuerpo, bg="#BDBDBD", height=1).pack(fill="x", padx=20, pady=4)
+                tk.Label(cuerpo,
+                         text="🐾 Validación normativa para alimentación animal: disponible en una versión futura.",
+                         font=FONT_NORMAL, bg=COLOR_BG, fg=COLOR_ACENTO).pack(pady=(2, 4))
 
-        # ── Caducidad en cascada (semanas) + desglose navegable ──
-        if caducidad_info:
-            self._construir_desglose_caducidad(cuerpo, caducidad_info["prod_id"])
+            # ── Caducidad en cascada (semanas) + desglose navegable ──
+            if caducidad_info:
+                self._construir_desglose_caducidad(cuerpo, caducidad_info["prod_id"])
 
-        tk.Frame(cuerpo, bg="#BDBDBD", height=1).pack(fill="x", padx=20, pady=8)
+            tk.Frame(cuerpo, bg="#BDBDBD", height=1).pack(fill="x", padx=20, pady=8)
 
-        # ── Tabla nutricional con redondeo Minsal ──
-        frame_tree = tk.Frame(cuerpo, bg=COLOR_BG)
-        frame_tree.pack(fill="both", expand=True, padx=15, pady=(0, 5))
+            # ── Tabla nutricional con redondeo Minsal ──
+            frame_tree = tk.Frame(cuerpo, bg=COLOR_BG)
+            frame_tree.pack(fill="both", expand=True, padx=15, pady=(0, 5))
 
-        col_p = f"Por {porcion_g:.0f} g"
-        tree = ttk.Treeview(frame_tree, columns=("nut", "c100", "cpor"),
-                            show="headings")
-        tree.heading("nut", text="Nutriente")
-        tree.heading("c100", text="Por 100 g")
-        tree.heading("cpor", text=col_p)
-        tree.column("nut",  width=295)
-        tree.column("c100", width=120, anchor="center")
-        tree.column("cpor", width=120, anchor="center")
+            col_p = f"Por {porcion_g:.0f} g"
+            tree = ttk.Treeview(frame_tree, columns=("nut", "c100", "cpor"),
+                                show="headings")
+            tree.heading("nut", text="Nutriente")
+            tree.heading("c100", text="Por 100 g")
+            tree.heading("cpor", text=col_p)
+            tree.column("nut",  width=295)
+            tree.column("c100", width=120, anchor="center")
+            tree.column("cpor", width=120, anchor="center")
 
-        tree.pack(fill="x", expand=True)
+            tree.pack(fill="x", expand=True)
 
-        for key in NUTRIENTES:
-            label = ETIQUETAS_NUTRIENTES.get(key, key)
-            v100 = tabla_100g.get(key, 0.0)
-            vpor = tabla_porcion.get(key, 0.0)
-            tree.insert("", "end", values=(
-                label, redondear_minsal(v100), redondear_minsal(vpor)))
-
-        # ── Micronutrientes filtrados ──
-        if micronutrientes:
-            tree.insert("", "end", values=("", "", ""))
-            tree.insert("", "end", values=("── Micronutrientes ──", "", ""))
-            for mn in micronutrientes:
-                marcas = ""
-                if mn.get("destacado"):
-                    marcas += " ★"
-                if mn.get("es_adicionado"):
-                    marcas += " ⊕"
-                label = f"    {mn['nombre']} ({mn['unidad']}){marcas}"
+            for key in NUTRIENTES:
+                if key in datos["ocultos"]:
+                    continue
+                label = ETIQUETAS_NUTRIENTES.get(key, key)
+                v100 = tabla_100g.get(key, 0.0)
+                vpor = tabla_porcion.get(key, 0.0)
                 tree.insert("", "end", values=(
-                    label,
-                    redondear_minsal(mn["cantidad_100g"]),
-                    f"{redondear_minsal(mn['cantidad_porcion'])} ({mn['pct_ddr']:.1f}% DDR)"))
+                    label, redondear_minsal(v100), redondear_minsal(vpor)))
 
-        tree.config(height=len(tree.get_children()))
+            # ── Micronutrientes filtrados (según la normativa elegida) ──
+            if datos["micros"]:
+                tree.insert("", "end", values=("", "", ""))
+                tree.insert("", "end", values=("── Micronutrientes ──", "", ""))
+                for mn in datos["micros"]:
+                    marcas = ""
+                    if mn.get("destacado"):
+                        marcas += " ★"
+                    if mn.get("es_adicionado"):
+                        marcas += " ⊕"
+                    label = f"    {mn['nombre']} ({mn['unidad']}){marcas}"
+                    tree.insert("", "end", values=(
+                        label,
+                        redondear_minsal(mn["cantidad_100g"]),
+                        f"{redondear_minsal(mn['cantidad_porcion'])} ({mn['pct_ddr']:.1f}% DDR)"))
 
-        # ── Lista de ingredientes aplanada + alérgenos (RSA Art 107) ──
-        if ficha is not None:
-            self._construir_bloque_etiquetado(cuerpo, ficha, cfg=self._config_global())
+            tree.config(height=len(tree.get_children()))
 
-        # ── Descriptores nutricionales (RSA Art 120) ──
-        if descriptores:
+            # ── Lista de ingredientes aplanada + alérgenos (RSA Art 107) ──
+            if datos["ficha"] is not None:
+                self._construir_bloque_etiquetado(cuerpo, datos["ficha"], cfg=self._config_global())
+
+            # ── Descriptores nutricionales (RSA Art 120) ──
+            if datos["descs"]:
+                tk.Frame(cuerpo, bg="#BDBDBD", height=1).pack(fill="x", padx=20, pady=4)
+                frame_desc = tk.Frame(cuerpo, bg=COLOR_BG)
+                frame_desc.pack(fill="x", padx=15, pady=(0, 4))
+                tk.Label(frame_desc, text="Descriptores Nutricionales (RSA Art 120):",
+                         font=FONT_BOLD, bg=COLOR_BG, fg=COLOR_ACENTO).pack(anchor="w")
+                for desc in datos["descs"]:
+                    color = ("#1565C0" if "Excelente" in desc or "Fortificado" in desc
+                             else "#43A047")
+                    tk.Label(frame_desc, text=f"  ✓ {desc}",
+                             font=FONT_NORMAL, bg=COLOR_BG, fg=color).pack(anchor="w")
+
+            # ── Normativa aplicada (selector en vivo) + sellos/destacadores ──
             tk.Frame(cuerpo, bg="#BDBDBD", height=1).pack(fill="x", padx=20, pady=4)
-            frame_desc = tk.Frame(cuerpo, bg=COLOR_BG)
-            frame_desc.pack(fill="x", padx=15, pady=(0, 4))
-            tk.Label(frame_desc, text="Descriptores Nutricionales (RSA Art 120):",
-                     font=FONT_BOLD, bg=COLOR_BG, fg=COLOR_ACENTO).pack(anchor="w")
-            for desc in descriptores:
-                color = "#1565C0" if "Excelente" in desc or "Fortificado" in desc else "#43A047"
-                tk.Label(frame_desc, text=f"  ✓ {desc}",
-                         font=FONT_NORMAL, bg=COLOR_BG, fg=color).pack(anchor="w")
+            frame_norm = tk.Frame(cuerpo, bg=COLOR_BG)
+            frame_norm.pack(fill="x", padx=15, pady=(0, 4))
 
-        # ── Sección de sellos / destacadores ──
-        tk.Frame(cuerpo, bg="#BDBDBD", height=1).pack(fill="x", padx=20, pady=4)
-        frame_norm = tk.Frame(cuerpo, bg=COLOR_BG)
-        frame_norm.pack(fill="x", padx=15, pady=(0, 4))
+            tk.Label(frame_norm, text="Normativa aplicada:", font=FONT_NORMAL,
+                    bg=COLOR_BG).pack(side="left")
+            norm_var = tk.StringVar(value=mapa_id_a_etiqueta.get(normativa_id, ""))
+            combo_norm = ttk.Combobox(frame_norm, textvariable=norm_var,
+                                      values=list(mapa_id_a_etiqueta.values()),
+                                      state="readonly", width=38, font=FONT_NORMAL)
+            combo_norm.pack(side="left", padx=6)
 
-        tk.Label(frame_norm, text="Normativa:", font=FONT_NORMAL, bg=COLOR_BG).pack(side="left")
-        normativas = listar_normativas()
-        norm_var = tk.StringVar()
-        combo_norm = ttk.Combobox(frame_norm, textvariable=norm_var,
-                                  values=normativas, state="readonly",
-                                  width=38, font=FONT_NORMAL)
-        combo_norm.pack(side="left", padx=6)
-        if normativas:
-            combo_norm.current(0)
+            efectivo_guardado_id = (normativa_guardada_id if normativa_guardada_id is not None
+                                    else id_normativa_activa)
+            if prod_id is not None and normativa_id != efectivo_guardado_id:
+                def _fijar_normativa():
+                    nonlocal normativa_guardada_id
+                    with Session(engine) as s:
+                        p = s.get(Producto, prod_id)
+                        if p is not None:
+                            p.normativa_id = normativa_id
+                            s.commit()
+                    normativa_guardada_id = normativa_id
+                    _dibujar_cuerpo(normativa_id)
+                self._boton(frame_norm, "📌 Fijar como normativa de este producto",
+                           _fijar_normativa, ancho=32).pack(side="left", padx=(10, 0))
 
-        frame_sellos = tk.Frame(cuerpo, bg=COLOR_BG)
-        frame_sellos.pack(fill="both", expand=False, padx=15, pady=(0, 10))
+            def _on_cambio_normativa(_event=None):
+                nuevo_id = mapa_etiqueta_a_id.get(norm_var.get())
+                if nuevo_id is not None and nuevo_id != normativa_id:
+                    _dibujar_cuerpo(nuevo_id)
+            combo_norm.bind("<<ComboboxSelected>>", _on_cambio_normativa)
 
-        tree_sellos = ttk.Treeview(frame_sellos,
-            columns=("cat", "nombre", "resultado"), show="headings", height=10)
-        tree_sellos.heading("cat", text="Tipo")
-        tree_sellos.heading("nombre", text="Indicador")
-        tree_sellos.heading("resultado", text="Resultado")
-        tree_sellos.column("cat", width=100, anchor="center")
-        tree_sellos.column("nombre", width=250)
-        tree_sellos.column("resultado", width=200, anchor="center")
-        tree_sellos.pack(fill="x", expand=True)
+            frame_sellos = tk.Frame(cuerpo, bg=COLOR_BG)
+            frame_sellos.pack(fill="both", expand=False, padx=15, pady=(0, 10))
 
-        tree_sellos.tag_configure("sello_si", foreground="#C62828")
-        tree_sellos.tag_configure("sello_no", foreground="#43A047")
-        tree_sellos.tag_configure("dest_si", foreground="#1565C0")
-        tree_sellos.tag_configure("dest_no", foreground="#9E9E9E")
+            tree_sellos = ttk.Treeview(frame_sellos,
+                columns=("cat", "nombre", "resultado"), show="headings", height=10)
+            tree_sellos.heading("cat", text="Tipo")
+            tree_sellos.heading("nombre", text="Indicador")
+            tree_sellos.heading("resultado", text="Resultado")
+            tree_sellos.column("cat", width=100, anchor="center")
+            tree_sellos.column("nombre", width=250)
+            tree_sellos.column("resultado", width=200, anchor="center")
+            tree_sellos.pack(fill="x", expand=True)
 
-        def _actualizar_sellos(*_args):
-            for item in tree_sellos.get_children():
-                tree_sellos.delete(item)
-            nombre_norm = norm_var.get()
-            if not nombre_norm:
-                return
-            sellos = calcular_sellos(nombre_norm, tabla_100g, tabla_porcion, critico)
-            for s in sellos:
+            tree_sellos.tag_configure("sello_si", foreground="#C62828")
+            tree_sellos.tag_configure("sello_no", foreground="#43A047")
+            tree_sellos.tag_configure("dest_si", foreground="#1565C0")
+            tree_sellos.tag_configure("dest_no", foreground="#9E9E9E")
+            for s in datos["sellos"]:
                 resultado = s["resultado"] or "—"
                 if s["categoria"] == "Sello":
                     tag = "sello_si" if "Con" in resultado else "sello_no"
@@ -493,9 +579,7 @@ class TablaNutricionalMixin:
                 tree_sellos.insert("", "end",
                     values=(s["categoria"], s["nombre"], resultado), tags=(tag,))
 
-        combo_norm.bind("<<ComboboxSelected>>", _actualizar_sellos)
-        if normativas:
-            _actualizar_sellos()
+        _dibujar_cuerpo(normativa_inicial_id)
 
     def _ver_tabla_prod(self, prod_id):
         try:
@@ -534,17 +618,3 @@ class TablaNutricionalMixin:
         except Exception as exc:
             messagebox.showerror("Error", str(exc))
 
-    def mostrar_vista_normativas_vacia(self):
-        """
-        El árbol ya expone la carpeta "Normativas", pero el módulo de gestión
-        (CRUD de normativas propias) todavía no existe — calcular_sellos()
-        sigue viva y se usa igual dentro de la Tabla Nutricional. Esto es solo
-        el placeholder de la carpeta en el explorador.
-        """
-        self.limpiar_pantalla()
-        self._cabecera("Normativas", self.mostrar_menu_principal)
-        frame = tk.Frame(self.container, bg=COLOR_BG)
-        frame.pack(expand=True, fill="both")
-        tk.Label(frame, text="📋", font=("Segoe UI", 40), bg=COLOR_BG).pack(pady=(60, 10))
-        tk.Label(frame, text="Módulo de Normativas en desarrollo / Próximamente",
-                 font=FONT_BOLD, bg=COLOR_BG, fg="#757575").pack()
