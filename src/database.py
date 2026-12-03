@@ -346,6 +346,20 @@ def asegurar_normativa_co_res2492() -> bool:
         es_activa=False)
 
 
+def asegurar_normativa_ar_ley27642() -> bool:
+    """Normativa "AR_LEY27642" (Argentina — Ley 27.642, Decreto 151/2022,
+    Etapa 2 / Perfil OPS) — nace es_activa=False: Chile sigue siendo la
+    normativa global activa por defecto. Ver _asegurar_normativa_sistema()."""
+    from src.normativas import PERFIL_AR_LEY27642
+    return _asegurar_normativa_sistema(
+        "AR_LEY27642", PERFIL_AR_LEY27642,
+        ("Octágonos de advertencia (Ley 27.642, Decreto 151/2022 Etapa 2), "
+        "VDR Mercosur de micronutrientes, alérgenos/aditivos (CAA Art. 235 "
+        "séptimo) y leyendas frontales de edulcorantes/cafeína vigentes en "
+        "Argentina."),
+        es_activa=False)
+
+
 def asegurar_configuracion_global() -> bool:
     """
     Crea el registro único (id=1) de ConfiguracionGlobal si todavía no

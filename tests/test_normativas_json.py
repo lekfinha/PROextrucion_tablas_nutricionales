@@ -31,7 +31,8 @@ from src.normativas import (PERFIL_CL_RSA, obtener_perfil_cl_rsa, calcular_sello
                             nutrientes_ocultos_tabla_json,
                             PERFIL_MX_NOM051, obtener_perfil_mx_nom051,
                             evaluar_leyendas_frontales_json,
-                            PERFIL_CO_RES2492, obtener_perfil_co_res2492)
+                            PERFIL_CO_RES2492, obtener_perfil_co_res2492,
+                            PERFIL_AR_LEY27642, obtener_perfil_ar_ley27642)
 from src.services import normativa_service
 from src.utils.redondeo import redondear_minsal
 
@@ -671,6 +672,114 @@ def test_obtener_perfil_co_res2492_no_muta_el_original():
     print("OK — obtener_perfil_co_res2492() devuelve una copia profunda independiente")
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# PERFIL_AR_LEY27642 — Argentina, Ley 27.642 (Decreto 151/2022 — Etapa 2 / OPS)
+# ──────────────────────────────────────────────────────────────────────────────
+
+def test_ar_exceso_grasas_totales_y_sin_octagono_trans():
+    """Argentina evalúa Grasas Totales (>=30% kcal), algo que ningún otro
+    perfil usa, y NO tiene octágono de Grasas Trans en absoluto."""
+    tabla = {"energia_kcal": 300, "grasa_total_g": 12,  # 12*9/300*100 = 36%
+            "azucares_totales_g": 0, "grasa_saturada_g": 0, "sodio_mg": 0,
+            "acidos_grasos_trans_g": 50}  # trans alto: no debe generar sello
+    resultados = calcular_sellos_json(PERFIL_AR_LEY27642, tabla, {}, critico=True)
+    sellos = {r["nombre"]: r["resultado"] for r in resultados if r["categoria"] == "Sello"}
+    assert sellos["Exceso en Grasas Totales"] == "Con Sello"
+    assert not any("Trans" in nombre for nombre in sellos)
+    print("OK — AR_LEY27642: Exceso en Grasas Totales (%kcal) y sin octágono de Grasas Trans")
+
+
+def test_ar_umbrales_liquidos_calorias_y_sodio():
+    """Líquidos: energia_kcal >= 25.0 y sodio_mg >= 40.0 (absoluto) cuando
+    la razón mg/kcal no alcanza 1.0 por sí sola."""
+    sobre_calorias = {"energia_kcal": 25, "grasa_total_g": 0, "azucares_totales_g": 0,
+                      "grasa_saturada_g": 0, "sodio_mg": 0}
+    bajo_calorias = {"energia_kcal": 24, "grasa_total_g": 0, "azucares_totales_g": 0,
+                     "grasa_saturada_g": 0, "sodio_mg": 0}
+    r_sobre = calcular_sellos_json(PERFIL_AR_LEY27642, sobre_calorias, {}, critico=True,
+                                   es_liquido=True)
+    r_bajo = calcular_sellos_json(PERFIL_AR_LEY27642, bajo_calorias, {}, critico=True,
+                                  es_liquido=True)
+    assert next(r["resultado"] for r in r_sobre if r["nombre"] == "Exceso en Calorías") == "Con Sello"
+    assert next(r["resultado"] for r in r_bajo if r["nombre"] == "Exceso en Calorías") == "Sin Sello"
+
+    # mg/kcal = 45/200 = 0.225 < 1.0, pero 45 >= 40 (absoluto) → Con Sello.
+    sodio_absoluto = {"energia_kcal": 200, "sodio_mg": 45, "grasa_total_g": 0,
+                      "azucares_totales_g": 0, "grasa_saturada_g": 0}
+    sodio_bajo = {"energia_kcal": 200, "sodio_mg": 35, "grasa_total_g": 0,
+                 "azucares_totales_g": 0, "grasa_saturada_g": 0}
+    r_sodio_ok = calcular_sellos_json(PERFIL_AR_LEY27642, sodio_absoluto, {}, critico=True,
+                                      es_liquido=True)
+    r_sodio_no = calcular_sellos_json(PERFIL_AR_LEY27642, sodio_bajo, {}, critico=True,
+                                      es_liquido=True)
+    assert next(r["resultado"] for r in r_sodio_ok if r["nombre"] == "Exceso en Sodio") == "Con Sello"
+    assert next(r["resultado"] for r in r_sodio_no if r["nombre"] == "Exceso en Sodio") == "Sin Sello"
+    print("OK — AR_LEY27642: umbrales líquidos de calorías (25kcal) y sodio (40mg) correctos")
+
+
+def test_ar_leyendas_frontales_independientes_de_criticos_anadidos():
+    """Edulcorantes y cafeína/taurina se disparan por la ficha de
+    etiquetado, sin necesidad de azúcares/grasas/sodio añadidos."""
+    engine = _engine()
+    with Session(engine) as s:
+        aspartamo = Ingrediente(nombre="Aspartamo", fabricante="A", declarables=["aspartamo"])
+        energizante = Ingrediente(nombre="Guaraná", fabricante="B", cafeina_taurina=True)
+        s.add_all([aspartamo, energizante])
+        s.flush()
+        prod = Producto(nombre="Bebida Funcional")
+        prod.receta_ingredientes = [
+            RecetaIngrediente(ingrediente=aspartamo, proporcion=0.5),
+            RecetaIngrediente(ingrediente=energizante, proporcion=0.5),
+        ]
+        s.add(prod)
+        s.commit()
+
+        ficha = consolidar_etiquetado(prod, perfil=PERFIL_AR_LEY27642)
+        leyendas = evaluar_leyendas_frontales_json(PERFIL_AR_LEY27642, ficha)
+        assert "CONTIENE EDULCORANTES, NO RECOMENDABLE EN NIÑOS/AS" in leyendas
+        assert "CONTIENE CAFEÍNA. EVITAR EN NIÑOS/AS" in leyendas
+
+        tabla_sin_criticos = {"energia_kcal": 50, "azucares_totales_g": 0,
+                              "grasa_total_g": 0, "grasa_saturada_g": 0, "sodio_mg": 0}
+        sellos = calcular_sellos_json(PERFIL_AR_LEY27642, tabla_sin_criticos, {}, critico=False)
+        assert not any(r["categoria"] == "Sello" for r in sellos)
+    print("OK — AR_LEY27642: leyendas de edulcorantes y cafeína independientes de críticos añadidos")
+
+
+def test_ar_bloqueo_claims_vdr_mercosur_y_terminologia():
+    """Un sello o leyenda frontal bloquea destacadores; VDR Mercosur
+    (Zinc 7mg, Vitamina A 600µg) y terminología Maní/Soja."""
+    assert PERFIL_AR_LEY27642["micronutrientes"]["ddr"]["Zinc"]["ddr"] == 7.0
+    assert PERFIL_AR_LEY27642["micronutrientes"]["ddr"]["Vitamina A"]["ddr"] == 600.0
+    por_codigo = {g["codigo"]: g["nombre"] for g in PERFIL_AR_LEY27642["alergenos"]["grupos_oficiales"]}
+    assert por_codigo["mani"] == "Maní"
+    assert por_codigo["soya"] == "Soja"
+
+    tabla_con_sello = {"energia_kcal": 300, "azucares_totales_g": 20, "grasa_total_g": 0,
+                       "grasa_saturada_g": 0, "sodio_mg": 0}
+    tabla_porcion_libre = {"grasa_total_g": 0.0, "colesterol_mg": 0.0}
+    resultados = calcular_sellos_json(PERFIL_AR_LEY27642, tabla_con_sello,
+                                      tabla_porcion_libre, critico=True)
+    assert any(r["resultado"] == "Con Sello" for r in resultados if r["categoria"] == "Sello")
+    destacadores = [r for r in resultados if r["categoria"] == "Destacador"]
+    assert destacadores and all(r["resultado"] == "" for r in destacadores)
+
+    # Sin sello pero con leyenda frontal: también bloquea.
+    resultados_leyenda = calcular_sellos_json(PERFIL_AR_LEY27642, {"grasa_total_g": 0.0,
+                                              "energia_kcal": 50}, tabla_porcion_libre,
+                                              critico=False, hay_leyenda_frontal=True)
+    destacadores_leyenda = [r for r in resultados_leyenda if r["categoria"] == "Destacador"]
+    assert destacadores_leyenda and all(r["resultado"] == "" for r in destacadores_leyenda)
+    print("OK — AR_LEY27642: bloqueo de claims por sello/leyenda, VDR Mercosur y terminología Maní/Soja")
+
+
+def test_obtener_perfil_ar_ley27642_no_muta_el_original():
+    perfil = obtener_perfil_ar_ley27642()
+    perfil["sellos_advertencia"]["umbrales_solidos"][0]["umbral"] = 999
+    assert PERFIL_AR_LEY27642["sellos_advertencia"]["umbrales_solidos"][0]["umbral"] != 999
+    print("OK — obtener_perfil_ar_ley27642() devuelve una copia profunda independiente")
+
+
 if __name__ == "__main__":
     test_paridad_sellos_cl_rsa_via_json_guardado()
     test_paridad_redondeo_minsal()
@@ -701,3 +810,8 @@ if __name__ == "__main__":
     test_co_micronutrientes_obligatorios_aunque_aporten_0_pct()
     test_co_sello_bloquea_claims_y_negrita_alergenos()
     test_obtener_perfil_co_res2492_no_muta_el_original()
+    test_ar_exceso_grasas_totales_y_sin_octagono_trans()
+    test_ar_umbrales_liquidos_calorias_y_sodio()
+    test_ar_leyendas_frontales_independientes_de_criticos_anadidos()
+    test_ar_bloqueo_claims_vdr_mercosur_y_terminologia()
+    test_obtener_perfil_ar_ley27642_no_muta_el_original()

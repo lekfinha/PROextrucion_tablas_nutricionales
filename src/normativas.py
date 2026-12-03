@@ -625,6 +625,13 @@ _GRUPOS_ALERGENOS_MX: list[dict] = [
     {"nombre": "Frutos de Cáscara (Nueces)",     "codigo": "frutos_secos"},
 ]
 
+# Mismos 8 grupos que México, salvo el nombre de maní: Colombia (Res. 810)
+# no usa "Cacahuate", que es terminología exclusivamente mexicana.
+_GRUPOS_ALERGENOS_CO: list[dict] = [
+    {**g, "nombre": "Maní"} if g["codigo"] == "mani" else g
+    for g in _GRUPOS_ALERGENOS_MX
+]
+
 
 # Compartidos entre perfiles que usan sellos "pct_energia"/"compuesto_or"
 # (hoy México y Colombia) — un umbral de sello generado a partir de un
@@ -849,7 +856,7 @@ def _construir_perfil_co_res2492() -> dict:
             "ddr": ddr,
         },
         "alergenos": {
-            "grupos_oficiales": _GRUPOS_ALERGENOS_MX,
+            "grupos_oficiales": _GRUPOS_ALERGENOS_CO,
             "umbral_sulfitos_mg_kg": 10.0,
             "destacar_en_lista_ingredientes": True,
             "mostrar_bloque_contiene": True,
@@ -902,6 +909,172 @@ def obtener_perfil_co_res2492() -> dict:
     """Copia profunda de PERFIL_CO_RES2492 — mismo motivo que
     obtener_perfil_cl_rsa()."""
     return copy.deepcopy(PERFIL_CO_RES2492)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PERFIL_AR_LEY27642 — Argentina, Ley 27.642 (Decreto 151/2022 — Etapa 2 /
+# Perfil OPS)
+#
+# Mismo patrón que México/Colombia: modo_critico="cualquiera_habilita_todos",
+# sellos "pct_energia"/"compuesto_or", leyendas_frontales_extra
+# independientes de críticos añadidos. Diferencias propias de Argentina:
+# SÍ tiene octágono de calorías (como México) y de grasas TOTALES (que
+# ningún otro perfil usa), pero NO tiene octágono de grasas trans; y sus 8
+# grupos de alérgenos se desglosan igual que Chile (cereales con gluten por
+# separado + sulfitos), solo con "Soja"/"Frutas Secas" en vez de
+# "Soya"/"Frutos Secos".
+# ══════════════════════════════════════════════════════════════════════════════
+
+# VDR (Valores Diarios de Referencia) Mercosur / Código Alimentario
+# Argentino — distintos de los tres catálogos anteriores.
+_VNR_AR_LEY27642: list[dict] = [
+    {"nombre": "Vitamina A",                 "unidad": "µg",  "ddr": 600.0},
+    {"nombre": "Vitamina C",                 "unidad": "mg",  "ddr": 45.0},
+    {"nombre": "Vitamina D",                 "unidad": "µg",  "ddr": 5.0},
+    {"nombre": "Vitamina E",                 "unidad": "mg",  "ddr": 10.0},
+    {"nombre": "Vitamina K",                 "unidad": "µg",  "ddr": 65.0},
+    {"nombre": "Tiamina (Vitamina B1)",      "unidad": "mg",  "ddr": 1.2},
+    {"nombre": "Riboflavina (Vitamina B2)",  "unidad": "mg",  "ddr": 1.3},
+    {"nombre": "Niacina (Vitamina B3)",      "unidad": "mg",  "ddr": 16.0},
+    {"nombre": "Vitamina B6",                "unidad": "mg",  "ddr": 1.3},
+    {"nombre": "Ácido Fólico (Vitamina B9)", "unidad": "µg",  "ddr": 240.0},
+    {"nombre": "Vitamina B12",               "unidad": "µg",  "ddr": 2.4},
+    {"nombre": "Biotina",                    "unidad": "µg",  "ddr": 30.0},
+    {"nombre": "Ácido Pantoténico",          "unidad": "mg",  "ddr": 5.0},
+    {"nombre": "Calcio",                     "unidad": "mg",  "ddr": 1000.0},
+    {"nombre": "Hierro",                     "unidad": "mg",  "ddr": 14.0},
+    {"nombre": "Fósforo",                    "unidad": "mg",  "ddr": 700.0},
+    {"nombre": "Yodo",                       "unidad": "µg",  "ddr": 130.0},
+    {"nombre": "Magnesio",                   "unidad": "mg",  "ddr": 260.0},
+    {"nombre": "Potasio",                    "unidad": "mg",  "ddr": 3500.0},
+    {"nombre": "Zinc",                       "unidad": "mg",  "ddr": 7.0},
+    {"nombre": "Selenio",                    "unidad": "µg",  "ddr": 34.0},
+    {"nombre": "Cobre",                      "unidad": "mg",  "ddr": 0.9},
+]
+
+# Mismo desglose de DECLARABLES que Chile (gluten por cereal + sulfitos),
+# con la terminología argentina del CAA Art. 235 séptimo: "Soja" en vez de
+# "Soya" y "Frutas Secas" en vez de "Frutos Secos" — el resto de nombres
+# (Maní, Gluten, Trigo, Avena, Cebada, Centeno, Espelta, Huevo, Leche,
+# Sulfitos, Crustáceos, Pescado) ya coincide con DECLARABLES.
+_RENOMBRES_ALERGENOS_AR: dict[str, str] = {"soya": "Soja", "frutos_secos": "Frutas Secas"}
+
+
+def _construir_perfil_ar_ley27642() -> dict:
+    colorantes_criticos = [c for c, (_, t) in DECLARABLES.items() if t == TIPO_COLORANTE]
+    edulcorantes_no_nutritivos = [c for c, (_, t) in DECLARABLES.items()
+                                  if t == TIPO_EDULCORANTE]
+    polialcoholes = [c for c, (_, t) in DECLARABLES.items() if t == TIPO_POLIALCOHOL]
+    ddr = {d["nombre"]: {"unidad": d["unidad"], "ddr": d["ddr"]} for d in _VNR_AR_LEY27642}
+    grupos_oficiales = [
+        {"nombre": _RENOMBRES_ALERGENOS_AR.get(codigo, nombre), "codigo": codigo}
+        for codigo, (nombre, t) in DECLARABLES.items() if t == TIPO_ALERGENO
+    ]
+
+    def _umbrales(umbral_calorias, sodio_absoluto):
+        return [
+            _sello_pct_energia("azucares_totales_g", "Exceso en Azúcares", 4.0, 10.0),
+            _sello_pct_energia("grasa_total_g", "Exceso en Grasas Totales", 9.0, 30.0),
+            _sello_pct_energia("grasa_saturada_g", "Exceso en Grasas Saturadas", 9.0, 10.0),
+            _sello_sodio(sodio_absoluto, "Exceso en Sodio"),
+            {"campo": "energia_kcal", "umbral": umbral_calorias, "nombre": "Exceso en Calorías"},
+        ]
+
+    return {
+        "metadata": {
+            "codigo": "AR_LEY27642",
+            "nombre": "Argentina - Ley 27.642 (Etiquetado Frontal)",
+            "pais": "Argentina",
+            "idioma_etiqueta": "es",
+        },
+        "tabla_nutricional": {
+            "base_principal": "100g_y_porcion",
+            "estrategia_redondeo": "estandar",
+            "mostrar_pct_ddr_macros": True,
+            "nutrientes_siempre_visibles": [
+                "energia_kcal", "carbohidratos_disp_g", "azucares_totales_g",
+                "azucares_anadidos_g", "proteinas_g", "grasa_total_g", "grasa_saturada_g",
+                "acidos_grasos_trans_g", "fibra_dietetica_g", "sodio_mg",
+            ],
+            "reglas_condicionales": [],
+            "factores_energia": {"proteinas_g": 4.0, "grasa_total_g": 9.0,
+                                 "carbohidratos_disp_g": 4.0, "fibra_dietetica_g": 2.0},
+        },
+        "sellos_advertencia": {
+            "activo": True,
+            "base_evaluacion": "100g_100ml",
+            "requiere_ingrediente_anadido": True,
+            "modo_critico": "cualquiera_habilita_todos",
+            "operador": ">=",
+            # Argentina SÍ tiene calorías y grasas totales; NO tiene trans.
+            "umbrales_solidos": _umbrales(275.0, 300.0),
+            "umbrales_liquidos": _umbrales(25.0, 40.0),
+            "leyendas_frontales_extra": [
+                {"trigger": "edulcorantes_o_polioles",
+                 "texto": "CONTIENE EDULCORANTES, NO RECOMENDABLE EN NIÑOS/AS"},
+                {"trigger": "cafeina_taurina",
+                 "texto": "CONTIENE CAFEÍNA. EVITAR EN NIÑOS/AS"},
+            ],
+        },
+        "micronutrientes": {
+            "umbral_minimo_declaracion_pct": 5.0,
+            "obligatorios_siempre": [],
+            "ddr": ddr,
+        },
+        "alergenos": {
+            "grupos_oficiales": grupos_oficiales,
+            "umbral_sulfitos_mg_kg": 10.0,
+            "destacar_en_lista_ingredientes": True,
+            "mostrar_bloque_contiene": True,
+            "prefijo_contiene": "CONTIENE:",
+            "prefijo_trazas": "PUEDE CONTENER:",
+        },
+        "ingredientes_y_aditivos": {
+            "umbral_desglose_compuesto_pct": 5.0,
+            "destacar_negrita": {
+                "edulcorantes_no_nutritivos": False,
+                "colorantes_criticos": False,
+                "alergenos": True,
+            },
+            "colorantes_criticos": colorantes_criticos,
+            "edulcorantes_no_nutritivos": edulcorantes_no_nutritivos,
+            "polialcoholes": polialcoholes,
+            "leyendas_obligatorias": [
+                {"texto": LEYENDA_FENILALANINA, "trigger": "codigos",
+                 "codigos": sorted(CODIGOS_FENILALANINA)},
+                {"texto": LEYENDA_LAXANTE, "trigger": "tipo_presente",
+                 "tipo": "polialcohol"},
+                {"texto": LEYENDA_CAFEINA, "trigger": "flag_ingrediente",
+                 "flag": "cafeina_taurina"},
+            ],
+        },
+        "descriptores_nutricionales": {
+            "activo": True,
+            "bloquear_si_tiene_sello_relacionado": True,
+            "bloquear_si_tiene_cualquier_sello": True,
+            "base_alternativa_bajo_30kcal_porcion": {
+                "activo": True, "umbral_kcal_porcion": 30, "factor_base_g": 50,
+            },
+            "claims": copy.deepcopy(_construir_perfil_cl_rsa()["descriptores_nutricionales"]["claims"]),
+        },
+        "reglas_infantiles": {
+            "activo": True,
+            "limite_azucar_anadido_g": 0.0,
+            "limite_fibra_g": 5.0,
+            "limite_sodio_mg": 100.0,
+            "prohibir_edulcorantes_no_nutritivos": True,
+            "prohibir_colorantes_criticos": True,
+        },
+    }
+
+
+PERFIL_AR_LEY27642: dict = _construir_perfil_ar_ley27642()
+
+
+def obtener_perfil_ar_ley27642() -> dict:
+    """Copia profunda de PERFIL_AR_LEY27642 — mismo motivo que
+    obtener_perfil_cl_rsa()."""
+    return copy.deepcopy(PERFIL_AR_LEY27642)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
