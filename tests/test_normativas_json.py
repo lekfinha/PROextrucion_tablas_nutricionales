@@ -28,7 +28,9 @@ from src.etiquetado import consolidar_etiquetado
 from src.normativas import (PERFIL_CL_RSA, obtener_perfil_cl_rsa, calcular_sellos,
                             calcular_sellos_json, evaluar_micronutrientes_json,
                             validar_alimento_infantil, redondear_valor_json,
-                            nutrientes_ocultos_tabla_json)
+                            nutrientes_ocultos_tabla_json,
+                            PERFIL_MX_NOM051, obtener_perfil_mx_nom051,
+                            evaluar_leyendas_frontales_json)
 from src.services import normativa_service
 from src.utils.redondeo import redondear_minsal
 
@@ -430,6 +432,150 @@ def test_importar_archivo_malformado_falla_con_error_claro():
     print("OK — importar un archivo malformado (JSON inválido o bloques faltantes) falla claro")
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# PERFIL_MX_NOM051 — México, NOM-051 (Mod. 2020 / Fase 3)
+# ──────────────────────────────────────────────────────────────────────────────
+
+def test_mx_pct_energia_azucares_saturadas_trans():
+    """tipo="pct_energia": el sello depara del % de energía que aporta el
+    nutriente, no de su valor absoluto."""
+    tabla_sobre_umbral = {"energia_kcal": 200, "azucares_totales_g": 6,
+                          "grasa_saturada_g": 3, "acidos_grasos_trans_g": 1,
+                          "sodio_mg": 50}
+    resultados = calcular_sellos_json(PERFIL_MX_NOM051, tabla_sobre_umbral, {}, critico=True)
+    por_nombre = {r["nombre"]: r["resultado"] for r in resultados if r["categoria"] == "Sello"}
+    # azúcares: 6*4/200*100 = 12% >= 10 → Con Sello
+    assert por_nombre["Exceso Azúcares"] == "Con Sello"
+    # saturadas: 3*9/200*100 = 13.5% >= 10 → Con Sello
+    assert por_nombre["Exceso Grasas Saturadas"] == "Con Sello"
+    # trans: 1*9/200*100 = 4.5% >= 1 → Con Sello
+    assert por_nombre["Exceso Grasas Trans"] == "Con Sello"
+
+    tabla_bajo_umbral = {"energia_kcal": 200, "azucares_totales_g": 1,
+                         "grasa_saturada_g": 0.1, "acidos_grasos_trans_g": 0.0,
+                         "sodio_mg": 0}
+    resultados_bajo = calcular_sellos_json(PERFIL_MX_NOM051, tabla_bajo_umbral, {}, critico=True)
+    por_nombre_bajo = {r["nombre"]: r["resultado"]
+                       for r in resultados_bajo if r["categoria"] == "Sello"}
+    # azúcares: 1*4/200*100 = 2% < 10 → Sin Sello
+    assert por_nombre_bajo["Exceso Azúcares"] == "Sin Sello"
+    print("OK — MX_NOM051: pct_energia evalúa % de energía, no valor absoluto")
+
+
+def test_mx_compuesto_or_sodio():
+    """tipo="compuesto_or": sodio dispara por mg/kcal (≥1.0) O por valor
+    absoluto (≥300 sólidos), cualquiera que se cumpla primero."""
+    # Solo la condición mg/kcal se cumple: 60/50 = 1.2 >= 1.0, pero 60 < 300.
+    solo_mg_kcal = {"energia_kcal": 50, "sodio_mg": 60}
+    r1 = calcular_sellos_json(PERFIL_MX_NOM051, solo_mg_kcal, {}, critico=True)
+    sodio1 = next(r["resultado"] for r in r1 if r["nombre"] == "Exceso Sodio")
+    assert sodio1 == "Con Sello"
+
+    # Solo la condición absoluta se cumple: 350 >= 300, pero 350/1000 = 0.35 < 1.0.
+    solo_absoluto = {"energia_kcal": 1000, "sodio_mg": 350}
+    r2 = calcular_sellos_json(PERFIL_MX_NOM051, solo_absoluto, {}, critico=True)
+    sodio2 = next(r["resultado"] for r in r2 if r["nombre"] == "Exceso Sodio")
+    assert sodio2 == "Con Sello"
+
+    # Ninguna condición se cumple.
+    ninguna = {"energia_kcal": 1000, "sodio_mg": 100}
+    r3 = calcular_sellos_json(PERFIL_MX_NOM051, ninguna, {}, critico=True)
+    sodio3 = next(r["resultado"] for r in r3 if r["nombre"] == "Exceso Sodio")
+    assert sodio3 == "Sin Sello"
+    print("OK — MX_NOM051: compuesto_or de sodio dispara por mg/kcal O por valor absoluto")
+
+
+def test_mx_cualquiera_habilita_todos_gatea_por_critico():
+    """modo_critico="cualquiera_habilita_todos": sin NINGÚN ingrediente
+    crítico (azúcar/grasa/sodio añadidos), no hay sellos aunque los
+    valores superen los umbrales; con al menos uno, se evalúan todos."""
+    tabla_sobre_todos_los_umbrales = {
+        "energia_kcal": 400, "azucares_totales_g": 20, "grasa_saturada_g": 20,
+        "acidos_grasos_trans_g": 10, "sodio_mg": 500,
+    }
+    sin_critico = calcular_sellos_json(PERFIL_MX_NOM051, tabla_sobre_todos_los_umbrales, {},
+                                       critico=False)
+    assert not any(r["categoria"] == "Sello" for r in sin_critico)
+
+    con_critico = calcular_sellos_json(PERFIL_MX_NOM051, tabla_sobre_todos_los_umbrales, {},
+                                       critico=True)
+    sellos_con_critico = [r for r in con_critico if r["categoria"] == "Sello"]
+    assert len(sellos_con_critico) == 5
+    assert all(r["resultado"] == "Con Sello" for r in sellos_con_critico)
+    print("OK — MX_NOM051: cualquiera_habilita_todos gatea todos los sellos por crítico")
+
+
+def test_mx_leyenda_frontal_edulcorantes_bloquea_destacadores():
+    """La leyenda frontal de edulcorantes se dispara por la ficha de
+    etiquetado (sin pasar por ningún sello) y, al combinarse con
+    bloquear_si_tiene_cualquier_sello, apaga los destacadores aunque no
+    haya ningún sello de por sí."""
+    engine = _engine()
+    with Session(engine) as s:
+        aspartamo = Ingrediente(nombre="Aspartamo", fabricante="A", declarables=["aspartamo"])
+        s.add(aspartamo)
+        s.flush()
+        prod = Producto(nombre="Gelatina Light")
+        prod.receta_ingredientes = [RecetaIngrediente(ingrediente=aspartamo, proporcion=1.0)]
+        s.add(prod)
+        s.commit()
+
+        ficha = consolidar_etiquetado(prod, perfil=PERFIL_MX_NOM051)
+        leyendas = evaluar_leyendas_frontales_json(PERFIL_MX_NOM051, ficha)
+        assert "CONTIENE EDULCORANTES, NO RECOMENDABLE EN NIÑOS" in leyendas
+
+        tabla_100g_sin_sellos = {"grasa_total_g": 0.0, "energia_kcal": 50}
+        tabla_porcion_libre = {"grasa_total_g": 0.0, "colesterol_mg": 0.0}
+
+        sin_leyenda = calcular_sellos_json(PERFIL_MX_NOM051, tabla_100g_sin_sellos,
+                                           tabla_porcion_libre, critico=False,
+                                           hay_leyenda_frontal=False)
+        libre_sin_leyenda = next(r["resultado"] for r in sin_leyenda if r["nombre"] == "Grasa Total")
+        assert libre_sin_leyenda != ""
+
+        con_leyenda = calcular_sellos_json(PERFIL_MX_NOM051, tabla_100g_sin_sellos,
+                                           tabla_porcion_libre, critico=False,
+                                           hay_leyenda_frontal=True)
+        libre_con_leyenda = next(r["resultado"] for r in con_leyenda if r["nombre"] == "Grasa Total")
+        assert libre_con_leyenda == ""
+    print("OK — MX_NOM051: leyenda frontal de edulcorantes bloquea destacadores positivos")
+
+
+def test_mx_negrita_alergenos_si_no_edulcorantes_ni_colorantes():
+    """MX_NOM051 invierte el patrón de negritas de Chile: destaca
+    alérgenos pero NO edulcorantes ni colorantes (al revés de CL_RSA)."""
+    engine = _engine()
+    with Session(engine) as s:
+        aspartamo = Ingrediente(nombre="Aspartamo", fabricante="A", declarables=["aspartamo"])
+        leche = Ingrediente(nombre="Suero", fabricante="B", declarables=["leche"])
+        s.add_all([aspartamo, leche])
+        s.flush()
+        prod = Producto(nombre="Postre")
+        prod.receta_ingredientes = [
+            RecetaIngrediente(ingrediente=aspartamo, proporcion=0.5),
+            RecetaIngrediente(ingrediente=leche, proporcion=0.5),
+        ]
+        s.add(prod)
+        s.commit()
+
+        texto_cl = consolidar_etiquetado(prod, perfil=PERFIL_CL_RSA).texto_ingredientes()
+        texto_mx = consolidar_etiquetado(prod, perfil=PERFIL_MX_NOM051).texto_ingredientes()
+
+        assert "**ASPARTAMO**" in texto_cl
+        assert "**Suero (Leche)**" not in texto_cl
+
+        assert "**ASPARTAMO**" not in texto_mx and "Aspartamo" in texto_mx
+        assert "**Suero (Leche)**" in texto_mx
+    print("OK — MX_NOM051: negrita de alérgenos sin edulcorantes/colorantes (al revés de CL_RSA)")
+
+
+def test_obtener_perfil_mx_nom051_no_muta_el_original():
+    perfil = obtener_perfil_mx_nom051()
+    perfil["sellos_advertencia"]["umbrales_solidos"][0]["umbral"] = 999
+    assert PERFIL_MX_NOM051["sellos_advertencia"]["umbrales_solidos"][0]["umbral"] != 999
+    print("OK — obtener_perfil_mx_nom051() devuelve una copia profunda independiente")
+
+
 if __name__ == "__main__":
     test_paridad_sellos_cl_rsa_via_json_guardado()
     test_paridad_redondeo_minsal()
@@ -449,3 +595,9 @@ if __name__ == "__main__":
     test_prefijo_trazas_se_aplica_sin_duplicar()
     test_exportar_importar_perfil_json_roundtrip()
     test_importar_archivo_malformado_falla_con_error_claro()
+    test_mx_pct_energia_azucares_saturadas_trans()
+    test_mx_compuesto_or_sodio()
+    test_mx_cualquiera_habilita_todos_gatea_por_critico()
+    test_mx_leyenda_frontal_edulcorantes_bloquea_destacadores()
+    test_mx_negrita_alergenos_si_no_edulcorantes_ni_colorantes()
+    test_obtener_perfil_mx_nom051_no_muta_el_original()

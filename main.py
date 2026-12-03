@@ -3,7 +3,8 @@ from src.database import (engine, Base, migrar_columnas_faltantes,
                           asegurar_familia_version, migrar_vida_util_a_dias,
                           asegurar_configuracion_global, asegurar_gluten_desde_cereales,
                           asegurar_fabricante_generico, migrar_fichas_a_documentos,
-                          asegurar_tipos_cambio, asegurar_normativa_cl_rsa)
+                          asegurar_tipos_cambio, asegurar_normativa_cl_rsa,
+                          asegurar_normativa_mx_nom051)
 
 # Importar TODOS los modelos para que Base.metadata los registre
 # y create_all() cree sus tablas en data/nutricion.db
@@ -57,6 +58,8 @@ def inicializar_sistema():
               ", ".join(creadas_tc))
     if asegurar_normativa_cl_rsa():
         print("Normativa CL_RSA (Chile) creada o actualizada al perfil vigente.")
+    if asegurar_normativa_mx_nom051():
+        print("Normativa MX_NOM051 (México) creada o actualizada al perfil vigente.")
     n_gluten = asegurar_gluten_desde_cereales()
     if n_gluten:
         print(f"Ingredientes con cereal marcado sin su alérgeno Gluten corregidos: {n_gluten}")

@@ -17,7 +17,7 @@ from src.models.configuracion import ConfiguracionGlobal
 from src.models.normativa import Normativa
 from src.normativas import (validar_alimento_infantil, validar_certificaciones_planta,
                            calcular_sellos_json, evaluar_micronutrientes_json,
-                           nutrientes_ocultos_tabla_json)
+                           nutrientes_ocultos_tabla_json, evaluar_leyendas_frontales_json)
 from src.etiquetado import (consolidar_etiquetado, DECLARABLES, REQUERIMIENTOS,
                             TIPO_ALERGENO, TIPO_COLORANTE, TIPO_EDULCORANTE,
                             TIPO_POLIALCOHOL, TIPO_ADVERTENCIA, TIPO_TRAZA)
@@ -406,13 +406,17 @@ class TablaNutricionalMixin:
                     ficha_r, micros_r, descs_r = ficha, micronutrientes, descriptores
                 infantil_r = (validar_alimento_infantil(tabla_100g, ficha_r, perfil=perfil)
                              if tipo_alimento == "infantil" else [])
+                leyendas_frontales_r = (evaluar_leyendas_frontales_json(perfil, ficha_r)
+                                        if perfil is not None else [])
                 sellos_r = (calcular_sellos_json(perfil, tabla_100g, tabla_porcion, critico,
-                                                es_liquido=es_liquido)
+                                                es_liquido=es_liquido,
+                                                hay_leyenda_frontal=bool(leyendas_frontales_r))
                            if perfil is not None else [])
                 ocultos_r = (nutrientes_ocultos_tabla_json(perfil, tabla_100g, tabla_porcion)
                             if perfil is not None else set())
             return {"ficha": ficha_r, "micros": micros_r, "descs": descs_r,
-                   "infantil": infantil_r, "sellos": sellos_r, "ocultos": ocultos_r}
+                   "infantil": infantil_r, "sellos": sellos_r, "ocultos": ocultos_r,
+                   "leyendas_frontales": leyendas_frontales_r}
 
         def _dibujar_cuerpo(normativa_id):
             for w in cuerpo.winfo_children():
@@ -578,6 +582,11 @@ class TablaNutricionalMixin:
                     tag = "dest_si" if resultado and resultado != "—" else "dest_no"
                 tree_sellos.insert("", "end",
                     values=(s["categoria"], s["nombre"], resultado), tags=(tag,))
+
+            for texto in datos["leyendas_frontales"]:
+                tk.Label(frame_sellos, text=f"⚠️ {texto}", font=FONT_BOLD, bg=COLOR_BG,
+                        fg=COLOR_PELIGRO, wraplength=500, justify="left").pack(
+                    anchor="w", pady=(6, 0))
 
         _dibujar_cuerpo(normativa_inicial_id)
 

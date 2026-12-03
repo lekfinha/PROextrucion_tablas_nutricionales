@@ -268,50 +268,69 @@ def asegurar_tipos_cambio() -> list[str]:
     return creadas
 
 
-def asegurar_normativa_cl_rsa() -> bool:
+def _asegurar_normativa_sistema(codigo: str, perfil: dict, descripcion: str,
+                                es_activa: bool) -> bool:
     """
-    Crea la normativa "CL_RSA" (Chile — RSA/Ley 20.606) si no existe —
-    requiere que la tabla ya exista (create_all corrido antes). Nace
-    es_activa=True (normativa global por defecto — hoy es la única) y
-    es_sistema=True (perfil base, protegido de borrado/edición directa en
-    la UI de gestión).
-
-    Si ya existe y sigue siendo es_sistema=True, sincroniza su
-    configuracion_json con el PERFIL_CL_RSA vigente cuando difieren — así
-    una corrección al perfil oficial (ej. un ajuste normativo en una
-    nueva versión de la app) llega sola a las bases ya en uso. Un clon del
-    usuario (es_sistema=False) nunca se toca aquí, aunque alguien le haya
-    cambiado el código a mano — se verifica es_sistema, no solo el código.
-
-    Retorna True si tuvo que crearla o corregir su configuracion_json.
+    Crea la normativa `codigo` (es_sistema=True) si no existe — requiere
+    que la tabla ya exista (create_all corrido antes). Si ya existe y
+    sigue siendo es_sistema=True, sincroniza su configuracion_json con
+    `perfil` cuando difieren, para que una corrección al perfil oficial
+    (ej. un ajuste normativo en una nueva versión de la app) llegue sola a
+    las bases ya en uso. Un clon del usuario (es_sistema=False) nunca se
+    toca aquí, aunque alguien le haya cambiado el código a mano — se
+    verifica es_sistema, no solo el código. Retorna True si tuvo que
+    crearla o corregir su configuracion_json.
     """
     import json
     from src.models.normativa import Normativa
-    from src.normativas import PERFIL_CL_RSA
 
     with Session(engine) as s:
-        existente = s.query(Normativa).filter_by(codigo="CL_RSA").first()
+        existente = s.query(Normativa).filter_by(codigo=codigo).first()
         if existente is not None:
             if not existente.es_sistema:
                 return False
-            if json.loads(existente.configuracion_json) == PERFIL_CL_RSA:
+            if json.loads(existente.configuracion_json) == perfil:
                 return False
-            existente.configuracion_json = json.dumps(PERFIL_CL_RSA, ensure_ascii=False)
+            existente.configuracion_json = json.dumps(perfil, ensure_ascii=False)
             s.commit()
             return True
         s.add(Normativa(
-            codigo="CL_RSA",
-            nombre=PERFIL_CL_RSA["metadata"]["nombre"],
-            pais=PERFIL_CL_RSA["metadata"]["pais"],
-            descripcion=("Sellos de advertencia, destacadores (Art. 120), DDR de "
-                        "micronutrientes, alérgenos/aditivos y reglas infantiles "
-                        "vigentes en Chile (D.S. 977/1996, Ley 20.606, Res. Ex. 427/2010)."),
-            configuracion_json=json.dumps(PERFIL_CL_RSA, ensure_ascii=False),
-            es_activa=True,
+            codigo=codigo,
+            nombre=perfil["metadata"]["nombre"],
+            pais=perfil["metadata"]["pais"],
+            descripcion=descripcion,
+            configuracion_json=json.dumps(perfil, ensure_ascii=False),
+            es_activa=es_activa,
             es_sistema=True,
         ))
         s.commit()
     return True
+
+
+def asegurar_normativa_cl_rsa() -> bool:
+    """Normativa "CL_RSA" (Chile — RSA/Ley 20.606) — nace es_activa=True
+    (normativa global por defecto). Ver _asegurar_normativa_sistema()."""
+    from src.normativas import PERFIL_CL_RSA
+    return _asegurar_normativa_sistema(
+        "CL_RSA", PERFIL_CL_RSA,
+        ("Sellos de advertencia, destacadores (Art. 120), DDR de "
+        "micronutrientes, alérgenos/aditivos y reglas infantiles "
+        "vigentes en Chile (D.S. 977/1996, Ley 20.606, Res. Ex. 427/2010)."),
+        es_activa=True)
+
+
+def asegurar_normativa_mx_nom051() -> bool:
+    """Normativa "MX_NOM051" (México — NOM-051-SCFI/SSA1-2010, Mod. 2020 /
+    Fase 3) — nace es_activa=False: Chile sigue siendo la normativa global
+    activa por defecto: México queda disponible para asignar a productos
+    puntuales o activar manualmente. Ver _asegurar_normativa_sistema()."""
+    from src.normativas import PERFIL_MX_NOM051
+    return _asegurar_normativa_sistema(
+        "MX_NOM051", PERFIL_MX_NOM051,
+        ("Sellos de exceso (NOM-051-SCFI/SSA1-2010, Mod. 2020 / Fase 3), "
+        "VNR de micronutrientes, alérgenos/aditivos y leyendas precautorias "
+        "frontales vigentes en México."),
+        es_activa=False)
 
 
 def asegurar_configuracion_global() -> bool:

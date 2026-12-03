@@ -52,28 +52,86 @@ def redondear_valor_json(perfil: dict, valor: float) -> str:
     return f"{round(valor, 2):g}"
 
 
+def _comparar_umbral(valor: float, umbral: float, operador: str) -> bool:
+    """`operador` es ">" o ">=" — cualquier otro valor se trata como ">="."""
+    return valor > umbral if operador == ">" else valor >= umbral
+
+
+def _valor_umbral(u: dict, tabla_100g: dict[str, float], operador_default: str) -> bool:
+    """
+    ¿Se cumple la condición de un umbral, según su "tipo"?
+    - "por_100g_100ml" (default, el único tipo que existía hasta ahora):
+      compara el valor por 100g/100ml directo contra `umbral`.
+    - "pct_energia": (valor_100g × factor_kcal / energía_100g) × 100 — el
+      % de la energía total que aporta ese nutriente (ej. azúcares/grasas
+      saturadas/trans en NOM-051). Si no hay energía, no dispara.
+    - "compuesto_or": dispara si CUALQUIERA de `condiciones` se cumple —
+      cada condición es "mg_por_kcal" (valor_100g / energía_100g) o
+      "por_100g_100ml" (valor_100g directo), cada una con su propio umbral.
+    """
+    tipo = u.get("tipo", "por_100g_100ml")
+    operador = u.get("operador", operador_default)
+    energia_100g = tabla_100g.get("energia_kcal", 0.0)
+
+    if tipo == "por_100g_100ml":
+        valor = tabla_100g.get(u["campo"], 0.0)
+        return _comparar_umbral(valor, u["umbral"], operador)
+
+    if tipo == "pct_energia":
+        if energia_100g <= 0:
+            return False
+        valor_100g = tabla_100g.get(u["campo"], 0.0)
+        factor_kcal = u.get("factor_kcal", 1.0)
+        pct = (valor_100g * factor_kcal / energia_100g) * 100.0
+        return _comparar_umbral(pct, u["umbral"], operador)
+
+    if tipo == "compuesto_or":
+        for cond in u.get("condiciones", []):
+            campo = cond.get("campo", u.get("campo"))
+            valor_100g = tabla_100g.get(campo, 0.0)
+            cond_operador = cond.get("operador", operador)
+            cond_tipo = cond["tipo"]
+            if cond_tipo == "mg_por_kcal":
+                if energia_100g > 0 and _comparar_umbral(
+                        valor_100g / energia_100g, cond["umbral"], cond_operador):
+                    return True
+            elif cond_tipo == "por_100g_100ml":
+                if _comparar_umbral(valor_100g, cond["umbral"], cond_operador):
+                    return True
+        return False
+
+    return False
+
+
 def _sellos_por_umbral_json(umbrales: list[dict], tabla_100g: dict[str, float],
-                            critico: bool) -> list[dict]:
+                            critico: bool, modo_critico: str,
+                            operador_default: str) -> list[dict]:
     """
     Una fila "Sello" por cada entrada de `umbrales` (ver
-    PERFIL_CL_RSA["sellos_advertencia"]["umbrales_solidos"]): "Con Sello" si
-    el valor por 100g alcanza el umbral Y (no requiere_critico O critico es
-    True); "Sin Sello"/"Sin sello" en caso contrario — la minúscula distinta
-    en "sin sello" cuando el producto no es crítico reproduce tal cual el
-    texto que ya mostraba _chile_ley_20606 (no es un typo a corregir aquí:
-    cambiarlo rompería la paridad con cualquier snapshot/exportación ya
-    generada con el texto actual).
+    PERFIL_CL_RSA["sellos_advertencia"]["umbrales_solidos"]).
+
+    `modo_critico`:
+    - "por_sello" (Chile): cada umbral verifica su propio
+      `requiere_critico` — "Con Sello" si el valor alcanza el umbral Y
+      (no requiere_critico O critico es True); si requiere_critico y no
+      hay crítico, "Sin sello" (minúscula — reproduce tal cual el texto
+      histórico de _chile_ley_20606; cambiarlo rompería la paridad con
+      cualquier snapshot/exportación ya generada).
+    - "cualquiera_habilita_todos" (México NOM-051 Fase 3): el gate ya se
+      resolvió ANTES de llamar a esta función (ver calcular_sellos_json) —
+      si se llegó hasta aquí, se evalúan TODOS los umbrales sin mirar su
+      `requiere_critico` individual.
     """
     resultados = []
     for u in umbrales:
-        requiere_critico = u.get("requiere_critico", True)
         nombre = u["nombre"]
-        if requiere_critico and not critico:
-            resultados.append({"categoria": "Sello", "nombre": nombre,
-                               "resultado": "Sin sello"})
-            continue
-        valor = tabla_100g.get(u["campo"], 0.0)
-        con_sello = valor >= u["umbral"]
+        if modo_critico == "por_sello":
+            requiere_critico = u.get("requiere_critico", True)
+            if requiere_critico and not critico:
+                resultados.append({"categoria": "Sello", "nombre": nombre,
+                                   "resultado": "Sin sello"})
+                continue
+        con_sello = _valor_umbral(u, tabla_100g, operador_default)
         resultados.append({"categoria": "Sello", "nombre": nombre,
                            "resultado": "Con Sello" if con_sello else "Sin Sello"})
     return resultados
@@ -135,8 +193,14 @@ def _evaluar_claim_json(claim: dict, tabla_100g: dict[str, float],
 
 
 def _destacadores_json(cfg: dict, tabla_100g: dict[str, float],
-                       tabla_porcion: dict[str, float]) -> list[dict]:
-    """Una fila "Destacador" por cada entrada de cfg["claims"]."""
+                       tabla_porcion: dict[str, float],
+                       bloqueado: bool = False) -> list[dict]:
+    """
+    Una fila "Destacador" por cada entrada de cfg["claims"]. `bloqueado`:
+    si es True (ver calcular_sellos_json — cfg.bloquear_si_tiene_cualquier_sello
+    y ya hay al menos un sello o leyenda frontal), ningún claim positivo se
+    evalúa: todos quedan en "" aunque el producto los cumpliría en el papel.
+    """
     if not cfg.get("activo", True):
         return []
     base_alt = cfg.get("base_alternativa_bajo_30kcal_porcion", {})
@@ -148,7 +212,8 @@ def _destacadores_json(cfg: dict, tabla_100g: dict[str, float],
         factor_base = base_alt.get("factor_base_g", 50) / 100.0
     resultados = []
     for claim in cfg.get("claims", []):
-        resultado = _evaluar_claim_json(claim, tabla_100g, tabla_porcion, bajo_30_kcal, factor_base)
+        resultado = ("" if bloqueado else
+                     _evaluar_claim_json(claim, tabla_100g, tabla_porcion, bajo_30_kcal, factor_base))
         resultados.append({"categoria": "Destacador", "nombre": claim["nombre"],
                            "resultado": resultado})
     return resultados
@@ -156,7 +221,8 @@ def _destacadores_json(cfg: dict, tabla_100g: dict[str, float],
 
 def calcular_sellos_json(perfil: dict, tabla_100g: dict[str, float],
                          tabla_porcion: dict[str, float], critico: bool,
-                         es_liquido: bool = False) -> list[dict]:
+                         es_liquido: bool = False,
+                         hay_leyenda_frontal: bool = False) -> list[dict]:
     """
     Sellos de advertencia + destacadores, enteramente guiados por
     perfil["sellos_advertencia"]/perfil["descriptores_nutricionales"].
@@ -167,21 +233,52 @@ def calcular_sellos_json(perfil: dict, tabla_100g: dict[str, float],
     equivocado que no evaluar nada). La señal de sólido/líquido la decide
     el llamador (ver Producto.densidad); este motor solo recibe el booleano.
 
-    Cada umbral es una entrada genérica {"campo", "umbral", "nombre",
-    "requiere_critico"} — un perfil clonado puede agregar cualquier campo
-    de la tabla nutricional (ej. "acidos_grasos_trans_g") a cualquiera de
-    las dos listas y se evalúa automáticamente, sin tocar este código.
+    `hay_leyenda_frontal`: si el llamador ya calculó que hay al menos una
+    leyenda precautoria frontal disparada (ver evaluar_leyendas_frontales_json
+    — necesita la ficha de etiquetado, que este motor no tiene), se suma a
+    "hay sello" para decidir si bloquear los destacadores (ver abajo).
+
+    `sellos_advertencia.modo_critico`:
+    - "por_sello" (default, Chile): cada umbral mira su propio
+      requiere_critico (sin cambios de comportamiento).
+    - "cualquiera_habilita_todos" (México NOM-051 Fase 3): si
+      requiere_ingrediente_anadido es true y el producto NO es "crítico",
+      no se evalúa NINGÚN umbral (0 sellos) — ver Producto.critico, la
+      señal disponible hoy de "tiene algún ingrediente añadido crítico".
+      Si sí lo es, se evalúan TODOS los umbrales de la lista.
+
+    Cada umbral es una entrada genérica — ver _valor_umbral() para los
+    "tipo" soportados ("por_100g_100ml"/"pct_energia"/"compuesto_or"). Un
+    perfil clonado puede agregar cualquier campo de la tabla nutricional a
+    cualquiera de las dos listas y se evalúa automáticamente, sin tocar
+    este código.
+
+    `descriptores_nutricionales.bloquear_si_tiene_cualquier_sello`: si es
+    true y hay al menos un "Con Sello" (o `hay_leyenda_frontal`), todos los
+    destacadores quedan en "" — un producto con sello no puede, además,
+    lucir un claim positivo (Libre/Bajo/Excelente fuente...).
     """
     sellos_cfg = perfil.get("sellos_advertencia", {})
-    resultados: list[dict] = []
+    sellos_resultados: list[dict] = []
     if sellos_cfg.get("activo", True):
-        umbrales = sellos_cfg.get("umbrales_liquidos") if es_liquido else None
-        if not umbrales:
-            umbrales = sellos_cfg.get("umbrales_solidos", [])
-        resultados += _sellos_por_umbral_json(umbrales, tabla_100g, critico)
-    resultados += _destacadores_json(
-        perfil.get("descriptores_nutricionales", {}), tabla_100g, tabla_porcion)
-    return resultados
+        modo_critico = sellos_cfg.get("modo_critico", "por_sello")
+        requiere_anadido = sellos_cfg.get("requiere_ingrediente_anadido", True)
+        gateado = (modo_critico == "cualquiera_habilita_todos"
+                  and requiere_anadido and not critico)
+        if not gateado:
+            umbrales = sellos_cfg.get("umbrales_liquidos") if es_liquido else None
+            if not umbrales:
+                umbrales = sellos_cfg.get("umbrales_solidos", [])
+            operador_default = sellos_cfg.get("operador", ">=")
+            sellos_resultados = _sellos_por_umbral_json(
+                umbrales, tabla_100g, critico, modo_critico, operador_default)
+
+    cfg_desc = perfil.get("descriptores_nutricionales", {})
+    hay_sello = any(r["resultado"] == "Con Sello" for r in sellos_resultados)
+    bloqueado = (cfg_desc.get("bloquear_si_tiene_cualquier_sello", False)
+                and (hay_sello or hay_leyenda_frontal))
+
+    return sellos_resultados + _destacadores_json(cfg_desc, tabla_100g, tabla_porcion, bloqueado)
 
 
 def evaluar_micronutrientes_json(perfil: dict, aportes_100g: dict[str, dict],
@@ -263,6 +360,45 @@ def nutrientes_ocultos_tabla_json(perfil: dict, tabla_100g: dict[str, float],
         if not (valor > regla["mayor_que"]):
             ocultar.update(regla.get("entonces_mostrar", []))
     return ocultar - siempre_visibles
+
+
+def evaluar_leyendas_frontales_json(perfil: dict, ficha) -> list[str]:
+    """
+    Leyendas precautorias de CARA FRONTAL (ej. "CONTIENE EDULCORANTES, NO
+    RECOMENDABLE EN NIÑOS") — perfil["sellos_advertencia"]["leyendas_frontales_extra"].
+    Distintas de ingredientes_y_aditivos.leyendas_obligatorias: estas van
+    junto a los sellos (fuera del envase), no en el párrafo de ingredientes.
+
+    `ficha`: el FichaEtiquetado de src.etiquetado.consolidar_etiquetado —
+    se leen sus `alertas` ya consolidadas, nunca se recorre el árbol BOM de
+    nuevo aquí.
+
+    Triggers soportados:
+    - "edulcorantes_o_polioles": algún edulcorante no nutritivo o
+      polialcohol presente (alertas de tipo TIPO_EDULCORANTE/TIPO_POLIALCOHOL
+      — no dependen de ninguna leyenda_obligatoria configurada).
+    - "cafeina_taurina": el perfil debe declarar una entrada
+      {"trigger": "flag_ingrediente", "flag": "cafeina_taurina"} en
+      ingredientes_y_aditivos.leyendas_obligatorias (como CL_RSA y
+      MX_NOM051) para que la ficha traiga la alerta correspondiente —
+      si no, esta leyenda frontal nunca encuentra nada que disparar.
+
+    Retorna la lista de textos (vacía si ninguno se disparó) en el orden
+    del perfil.
+    """
+    reglas = perfil.get("sellos_advertencia", {}).get("leyendas_frontales_extra", [])
+    salidas: list[str] = []
+    for regla in reglas:
+        trigger = regla.get("trigger")
+        disparada = False
+        if trigger == "edulcorantes_o_polioles":
+            disparada = any(a.tipo in (TIPO_EDULCORANTE, TIPO_POLIALCOHOL) for a in ficha.alertas)
+        elif trigger == "cafeina_taurina":
+            disparada = any(a.tipo == TIPO_ADVERTENCIA and a.nombre == LEYENDA_CAFEINA
+                            for a in ficha.alertas)
+        if disparada:
+            salidas.append(regla["texto"])
+    return salidas
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -430,6 +566,184 @@ def obtener_perfil_cl_rsa() -> dict:
     perfil vigente al armar una normativa personalizada a partir de él
     (ver tests/test_normativas_json.py)."""
     return copy.deepcopy(PERFIL_CL_RSA)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PERFIL_MX_NOM051 — México, NOM-051-SCFI/SSA1-2010 (Modificación 2020 / Fase 3)
+#
+# Primer perfil que de verdad ejercita las extensiones genéricas del motor
+# (modo_critico="cualquiera_habilita_todos", tipo="pct_energia"/"compuesto_or",
+# leyendas_frontales_extra, bloquear_si_tiene_cualquier_sello) — sirven de
+# plantilla para Colombia/Argentina más adelante sin tocar el motor de nuevo.
+# ══════════════════════════════════════════════════════════════════════════════
+
+# VNR (Valores Nutrimentales de Referencia) oficiales NOM-051 — distintos de
+# los DDR chilenos (Codex/FDA): no se derivan de DDR_RSA_CHILE a propósito.
+_VNR_MX_NOM051: list[dict] = [
+    {"nombre": "Vitamina A",                 "unidad": "µg",  "ddr": 568.0},
+    {"nombre": "Vitamina C",                 "unidad": "mg",  "ddr": 60.0},
+    {"nombre": "Vitamina D",                 "unidad": "µg",  "ddr": 5.6},
+    {"nombre": "Vitamina E",                 "unidad": "mg",  "ddr": 11.0},
+    {"nombre": "Vitamina K",                 "unidad": "µg",  "ddr": 78.0},
+    {"nombre": "Tiamina (Vitamina B1)",      "unidad": "mg",  "ddr": 1.0},
+    {"nombre": "Riboflavina (Vitamina B2)",  "unidad": "mg",  "ddr": 1.1},
+    {"nombre": "Niacina (Vitamina B3)",      "unidad": "mg",  "ddr": 13.0},
+    {"nombre": "Vitamina B6",                "unidad": "mg",  "ddr": 1.1},
+    {"nombre": "Ácido Fólico (Vitamina B9)", "unidad": "µg",  "ddr": 380.0},
+    {"nombre": "Vitamina B12",               "unidad": "µg",  "ddr": 2.1},
+    {"nombre": "Biotina",                    "unidad": "µg",  "ddr": 30.0},
+    {"nombre": "Ácido Pantoténico",          "unidad": "mg",  "ddr": 4.0},
+    {"nombre": "Calcio",                     "unidad": "mg",  "ddr": 900.0},
+    {"nombre": "Hierro",                     "unidad": "mg",  "ddr": 17.0},
+    {"nombre": "Fósforo",                    "unidad": "mg",  "ddr": 700.0},
+    {"nombre": "Yodo",                       "unidad": "µg",  "ddr": 130.0},
+    {"nombre": "Magnesio",                   "unidad": "mg",  "ddr": 248.0},
+    {"nombre": "Potasio",                    "unidad": "mg",  "ddr": 3500.0},
+    {"nombre": "Zinc",                       "unidad": "mg",  "ddr": 10.0},
+    {"nombre": "Selenio",                    "unidad": "µg",  "ddr": 41.0},
+    {"nombre": "Cobre",                      "unidad": "mg",  "ddr": 0.65},
+]
+
+# Los 8 grupos de alérgenos oficiales de México — a propósito NO derivados
+# de DECLARABLES (que trae gluten desglosado en 5 cereales + sulfitos, un
+# catálogo pensado para Chile): acá son exactamente 8, sin desglose de
+# cereales, con "Cacahuate (Maní)" como lo nombra la norma mexicana.
+_GRUPOS_ALERGENOS_MX: list[dict] = [
+    {"nombre": "Cereales que Contienen Gluten", "codigo": "gluten"},
+    {"nombre": "Crustáceos",                    "codigo": "crustaceos"},
+    {"nombre": "Huevo",                         "codigo": "huevo"},
+    {"nombre": "Pescado",                       "codigo": "pescado"},
+    {"nombre": "Cacahuate (Maní)",               "codigo": "mani"},
+    {"nombre": "Soya",                           "codigo": "soya"},
+    {"nombre": "Leche",                          "codigo": "leche"},
+    {"nombre": "Frutos de Cáscara (Nueces)",     "codigo": "frutos_secos"},
+]
+
+
+def _construir_perfil_mx_nom051() -> dict:
+    colorantes_criticos = [c for c, (_, t) in DECLARABLES.items() if t == TIPO_COLORANTE]
+    edulcorantes_no_nutritivos = [c for c, (_, t) in DECLARABLES.items()
+                                  if t == TIPO_EDULCORANTE]
+    polialcoholes = [c for c, (_, t) in DECLARABLES.items() if t == TIPO_POLIALCOHOL]
+    ddr = {d["nombre"]: {"unidad": d["unidad"], "ddr": d["ddr"]} for d in _VNR_MX_NOM051}
+
+    def _sello_pct_energia(campo, nombre, factor_kcal, umbral):
+        return {"campo": campo, "nombre": nombre, "tipo": "pct_energia",
+               "factor_kcal": factor_kcal, "umbral": umbral}
+
+    def _sello_sodio(umbral_absoluto):
+        return {"campo": "sodio_mg", "nombre": "Exceso Sodio", "tipo": "compuesto_or",
+               "condiciones": [
+                   {"tipo": "mg_por_kcal", "umbral": 1.0},
+                   {"tipo": "por_100g_100ml", "umbral": umbral_absoluto},
+               ]}
+
+    return {
+        "metadata": {
+            "codigo": "MX_NOM051",
+            "nombre": "México - NOM-051 (Mod. 2020 / Fase 3)",
+            "pais": "México",
+            "idioma_etiqueta": "es",
+        },
+        "tabla_nutricional": {
+            "base_principal": "100g_y_porcion",
+            "estrategia_redondeo": "estandar",
+            "mostrar_pct_ddr_macros": False,
+            "nutrientes_siempre_visibles": [
+                "energia_kcal", "proteinas_g", "grasa_total_g", "grasa_saturada_g",
+                "acidos_grasos_trans_g", "carbohidratos_disp_g", "azucares_totales_g",
+                "azucares_anadidos_g", "fibra_dietetica_g", "sodio_mg",
+            ],
+            "reglas_condicionales": [],
+            "factores_energia": {"proteinas_g": 4.0, "grasa_total_g": 9.0,
+                                 "carbohidratos_disp_g": 4.0, "fibra_dietetica_g": 2.0},
+        },
+        "sellos_advertencia": {
+            "activo": True,
+            "base_evaluacion": "100g_100ml",
+            "requiere_ingrediente_anadido": True,
+            "modo_critico": "cualquiera_habilita_todos",
+            "operador": ">=",
+            "umbrales_solidos": [
+                {"campo": "energia_kcal", "umbral": 275, "nombre": "Exceso Calorías"},
+                _sello_pct_energia("azucares_totales_g", "Exceso Azúcares", 4.0, 10.0),
+                _sello_pct_energia("grasa_saturada_g", "Exceso Grasas Saturadas", 9.0, 10.0),
+                _sello_pct_energia("acidos_grasos_trans_g", "Exceso Grasas Trans", 9.0, 1.0),
+                _sello_sodio(300.0),
+            ],
+            "umbrales_liquidos": [
+                {"campo": "energia_kcal", "umbral": 70.0, "nombre": "Exceso Calorías"},
+                _sello_pct_energia("azucares_totales_g", "Exceso Azúcares", 4.0, 10.0),
+                _sello_pct_energia("grasa_saturada_g", "Exceso Grasas Saturadas", 9.0, 10.0),
+                _sello_pct_energia("acidos_grasos_trans_g", "Exceso Grasas Trans", 9.0, 1.0),
+                _sello_sodio(100.0),
+            ],
+            "leyendas_frontales_extra": [
+                {"trigger": "edulcorantes_o_polioles",
+                 "texto": "CONTIENE EDULCORANTES, NO RECOMENDABLE EN NIÑOS"},
+                {"trigger": "cafeina_taurina",
+                 "texto": "CONTIENE CAFEÍNA EVITAR EN NIÑOS"},
+            ],
+        },
+        "micronutrientes": {
+            "umbral_minimo_declaracion_pct": 5.0,
+            "obligatorios_siempre": [],
+            "ddr": ddr,
+        },
+        "alergenos": {
+            "grupos_oficiales": _GRUPOS_ALERGENOS_MX,
+            "umbral_sulfitos_mg_kg": 10.0,
+            "destacar_en_lista_ingredientes": True,
+            "mostrar_bloque_contiene": True,
+            "prefijo_contiene": "CONTIENE:",
+            "prefijo_trazas": "PUEDE CONTENER:",
+        },
+        "ingredientes_y_aditivos": {
+            "umbral_desglose_compuesto_pct": 5.0,
+            "destacar_negrita": {
+                "edulcorantes_no_nutritivos": False,
+                "colorantes_criticos": False,
+                "alergenos": True,
+            },
+            "colorantes_criticos": colorantes_criticos,
+            "edulcorantes_no_nutritivos": edulcorantes_no_nutritivos,
+            "polialcoholes": polialcoholes,
+            "leyendas_obligatorias": [
+                {"texto": LEYENDA_FENILALANINA, "trigger": "codigos",
+                 "codigos": sorted(CODIGOS_FENILALANINA)},
+                {"texto": LEYENDA_LAXANTE, "trigger": "tipo_presente",
+                 "tipo": "polialcohol"},
+                {"texto": LEYENDA_CAFEINA, "trigger": "flag_ingrediente",
+                 "flag": "cafeina_taurina"},
+            ],
+        },
+        "descriptores_nutricionales": {
+            "activo": True,
+            "bloquear_si_tiene_sello_relacionado": True,
+            "bloquear_si_tiene_cualquier_sello": True,
+            "base_alternativa_bajo_30kcal_porcion": {
+                "activo": True, "umbral_kcal_porcion": 30, "factor_base_g": 50,
+            },
+            "claims": copy.deepcopy(_construir_perfil_cl_rsa()["descriptores_nutricionales"]["claims"]),
+        },
+        "reglas_infantiles": {
+            "activo": True,
+            "limite_azucar_anadido_g": 0.0,
+            "limite_fibra_g": 5.0,
+            "limite_sodio_mg": 100.0,
+            "prohibir_edulcorantes_no_nutritivos": True,
+            "prohibir_colorantes_criticos": True,
+        },
+    }
+
+
+PERFIL_MX_NOM051: dict = _construir_perfil_mx_nom051()
+
+
+def obtener_perfil_mx_nom051() -> dict:
+    """Copia profunda de PERFIL_MX_NOM051 — mismo motivo que
+    obtener_perfil_cl_rsa()."""
+    return copy.deepcopy(PERFIL_MX_NOM051)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
