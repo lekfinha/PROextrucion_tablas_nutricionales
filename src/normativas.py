@@ -293,6 +293,11 @@ def evaluar_micronutrientes_json(perfil: dict, aportes_100g: dict[str, dict],
     perfil["micronutrientes"]["ddr"] no se puede evaluar contra ESE perfil
     (DDR desconocida) y se omite — no es un error, es "no definido aquí".
 
+    `obligatorios_siempre` (ej. Colombia Res. 2492: Vitamina A/D, Hierro,
+    Calcio, Zinc) fuerza su fila en la tabla aunque el producto no lo
+    declare en absoluto (ni una entrada en aportes_100g) — se sintetiza un
+    aporte de 0 para que se muestre "0" / "0% DDR" en vez de desaparecer.
+
     Los umbrales de descriptor (20%/10% DDR → Excelente/Buena fuente,
     Fortificado) son los de RSA Art 118/120 y no forman parte del bloque
     `micronutrientes` del esquema (no se pidieron configurables); solo el
@@ -309,7 +314,8 @@ def evaluar_micronutrientes_json(perfil: dict, aportes_100g: dict[str, dict],
 
     tabla: list[dict] = []
     descriptores: list[str] = []
-    for nombre, reg in aportes_100g.items():
+    for nombre in set(aportes_100g) | obligatorios:
+        reg = aportes_100g.get(nombre, {})
         info_ddr = ddr_catalogo.get(nombre)
         if info_ddr is None or info_ddr.get("ddr", 0) <= 0:
             continue
@@ -620,23 +626,28 @@ _GRUPOS_ALERGENOS_MX: list[dict] = [
 ]
 
 
+# Compartidos entre perfiles que usan sellos "pct_energia"/"compuesto_or"
+# (hoy México y Colombia) — un umbral de sello generado a partir de un
+# nombre/campo/factor, sin repetir la forma del dict en cada perfil nuevo.
+def _sello_pct_energia(campo, nombre, factor_kcal, umbral):
+    return {"campo": campo, "nombre": nombre, "tipo": "pct_energia",
+           "factor_kcal": factor_kcal, "umbral": umbral}
+
+
+def _sello_sodio(umbral_absoluto, nombre="Exceso Sodio"):
+    return {"campo": "sodio_mg", "nombre": nombre, "tipo": "compuesto_or",
+           "condiciones": [
+               {"tipo": "mg_por_kcal", "umbral": 1.0},
+               {"tipo": "por_100g_100ml", "umbral": umbral_absoluto},
+           ]}
+
+
 def _construir_perfil_mx_nom051() -> dict:
     colorantes_criticos = [c for c, (_, t) in DECLARABLES.items() if t == TIPO_COLORANTE]
     edulcorantes_no_nutritivos = [c for c, (_, t) in DECLARABLES.items()
                                   if t == TIPO_EDULCORANTE]
     polialcoholes = [c for c, (_, t) in DECLARABLES.items() if t == TIPO_POLIALCOHOL]
     ddr = {d["nombre"]: {"unidad": d["unidad"], "ddr": d["ddr"]} for d in _VNR_MX_NOM051}
-
-    def _sello_pct_energia(campo, nombre, factor_kcal, umbral):
-        return {"campo": campo, "nombre": nombre, "tipo": "pct_energia",
-               "factor_kcal": factor_kcal, "umbral": umbral}
-
-    def _sello_sodio(umbral_absoluto):
-        return {"campo": "sodio_mg", "nombre": "Exceso Sodio", "tipo": "compuesto_or",
-               "condiciones": [
-                   {"tipo": "mg_por_kcal", "umbral": 1.0},
-                   {"tipo": "por_100g_100ml", "umbral": umbral_absoluto},
-               ]}
 
     return {
         "metadata": {
@@ -744,6 +755,153 @@ def obtener_perfil_mx_nom051() -> dict:
     """Copia profunda de PERFIL_MX_NOM051 — mismo motivo que
     obtener_perfil_cl_rsa()."""
     return copy.deepcopy(PERFIL_MX_NOM051)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PERFIL_CO_RES2492 — Colombia, Res. 810 de 2021 modificada por Res. 2492 de 2022
+#
+# Mismo patrón que MX_NOM051: modo_critico="cualquiera_habilita_todos",
+# sellos "pct_energia"/"compuesto_or", leyendas_frontales_extra. La única
+# diferencia estructural es que Colombia NO tiene octágono de calorías (solo
+# azúcares/grasas saturadas/grasas trans/sodio) y su leyenda de edulcorantes
+# no depende de ningún crítico añadido (ver evaluar_leyendas_frontales_json).
+# ══════════════════════════════════════════════════════════════════════════════
+
+# VRN (Valores de Referencia de Nutrientes) oficiales Res. 810/2021 —
+# distintos tanto de los DDR chilenos como del VNR mexicano.
+_VNR_CO_RES2492: list[dict] = [
+    {"nombre": "Vitamina A",                 "unidad": "µg",  "ddr": 800.0},
+    {"nombre": "Vitamina C",                 "unidad": "mg",  "ddr": 90.0},
+    {"nombre": "Vitamina D",                 "unidad": "µg",  "ddr": 15.0},
+    {"nombre": "Vitamina E",                 "unidad": "mg",  "ddr": 15.0},
+    {"nombre": "Vitamina K",                 "unidad": "µg",  "ddr": 120.0},
+    {"nombre": "Tiamina (Vitamina B1)",      "unidad": "mg",  "ddr": 1.2},
+    {"nombre": "Riboflavina (Vitamina B2)",  "unidad": "mg",  "ddr": 1.3},
+    {"nombre": "Niacina (Vitamina B3)",      "unidad": "mg",  "ddr": 16.0},
+    {"nombre": "Vitamina B6",                "unidad": "mg",  "ddr": 1.7},
+    {"nombre": "Ácido Fólico (Vitamina B9)", "unidad": "µg",  "ddr": 400.0},
+    {"nombre": "Vitamina B12",               "unidad": "µg",  "ddr": 2.4},
+    {"nombre": "Biotina",                    "unidad": "µg",  "ddr": 30.0},
+    {"nombre": "Ácido Pantoténico",          "unidad": "mg",  "ddr": 5.0},
+    {"nombre": "Calcio",                     "unidad": "mg",  "ddr": 1000.0},
+    {"nombre": "Hierro",                     "unidad": "mg",  "ddr": 18.0},
+    {"nombre": "Fósforo",                    "unidad": "mg",  "ddr": 700.0},
+    {"nombre": "Yodo",                       "unidad": "µg",  "ddr": 150.0},
+    {"nombre": "Magnesio",                   "unidad": "mg",  "ddr": 400.0},
+    {"nombre": "Potasio",                    "unidad": "mg",  "ddr": 3500.0},
+    {"nombre": "Zinc",                       "unidad": "mg",  "ddr": 11.0},
+    {"nombre": "Selenio",                    "unidad": "µg",  "ddr": 55.0},
+    {"nombre": "Cobre",                      "unidad": "mg",  "ddr": 0.9},
+]
+
+
+def _construir_perfil_co_res2492() -> dict:
+    colorantes_criticos = [c for c, (_, t) in DECLARABLES.items() if t == TIPO_COLORANTE]
+    edulcorantes_no_nutritivos = [c for c, (_, t) in DECLARABLES.items()
+                                  if t == TIPO_EDULCORANTE]
+    polialcoholes = [c for c, (_, t) in DECLARABLES.items() if t == TIPO_POLIALCOHOL]
+    ddr = {d["nombre"]: {"unidad": d["unidad"], "ddr": d["ddr"]} for d in _VNR_CO_RES2492}
+
+    def _umbrales(sodio_absoluto):
+        return [
+            _sello_pct_energia("azucares_totales_g", "Exceso en Azúcares", 4.0, 10.0),
+            _sello_pct_energia("grasa_saturada_g", "Exceso en Grasas Saturadas", 9.0, 10.0),
+            _sello_pct_energia("acidos_grasos_trans_g", "Exceso en Grasas Trans", 9.0, 1.0),
+            _sello_sodio(sodio_absoluto, "Exceso en Sodio"),
+        ]
+
+    return {
+        "metadata": {
+            "codigo": "CO_RES2492",
+            "nombre": "Colombia - Res. 810 / Res. 2492",
+            "pais": "Colombia",
+            "idioma_etiqueta": "es",
+        },
+        "tabla_nutricional": {
+            "base_principal": "100g_y_porcion",
+            "estrategia_redondeo": "estandar",
+            "mostrar_pct_ddr_macros": False,
+            "nutrientes_siempre_visibles": [
+                "energia_kcal", "grasa_total_g", "grasa_saturada_g",
+                "acidos_grasos_trans_g", "carbohidratos_disp_g", "fibra_dietetica_g",
+                "azucares_totales_g", "azucares_anadidos_g", "proteinas_g", "sodio_mg",
+            ],
+            "reglas_condicionales": [],
+            "factores_energia": {"proteinas_g": 4.0, "grasa_total_g": 9.0,
+                                 "carbohidratos_disp_g": 4.0, "fibra_dietetica_g": 2.0},
+        },
+        "sellos_advertencia": {
+            "activo": True,
+            "base_evaluacion": "100g_100ml",
+            "requiere_ingrediente_anadido": True,
+            "modo_critico": "cualquiera_habilita_todos",
+            "operador": ">=",
+            # Colombia no tiene octágono de calorías — solo los 4 de abajo.
+            "umbrales_solidos": _umbrales(300.0),
+            "umbrales_liquidos": _umbrales(100.0),
+            "leyendas_frontales_extra": [
+                {"trigger": "edulcorantes_o_polioles", "texto": "CONTIENE EDULCORANTES"},
+            ],
+        },
+        "micronutrientes": {
+            "umbral_minimo_declaracion_pct": 5.0,
+            "obligatorios_siempre": ["Vitamina A", "Vitamina D", "Hierro", "Calcio", "Zinc"],
+            "ddr": ddr,
+        },
+        "alergenos": {
+            "grupos_oficiales": _GRUPOS_ALERGENOS_MX,
+            "umbral_sulfitos_mg_kg": 10.0,
+            "destacar_en_lista_ingredientes": True,
+            "mostrar_bloque_contiene": True,
+            "prefijo_contiene": "CONTIENE:",
+            "prefijo_trazas": "PUEDE CONTENER:",
+        },
+        "ingredientes_y_aditivos": {
+            "umbral_desglose_compuesto_pct": 5.0,
+            "destacar_negrita": {
+                "edulcorantes_no_nutritivos": False,
+                "colorantes_criticos": False,
+                "alergenos": True,
+            },
+            "colorantes_criticos": colorantes_criticos,
+            "edulcorantes_no_nutritivos": edulcorantes_no_nutritivos,
+            "polialcoholes": polialcoholes,
+            "leyendas_obligatorias": [
+                {"texto": LEYENDA_FENILALANINA, "trigger": "codigos",
+                 "codigos": sorted(CODIGOS_FENILALANINA)},
+                {"texto": LEYENDA_LAXANTE, "trigger": "tipo_presente",
+                 "tipo": "polialcohol"},
+                {"texto": LEYENDA_CAFEINA, "trigger": "flag_ingrediente",
+                 "flag": "cafeina_taurina"},
+            ],
+        },
+        "descriptores_nutricionales": {
+            "activo": True,
+            "bloquear_si_tiene_sello_relacionado": True,
+            "bloquear_si_tiene_cualquier_sello": True,
+            "base_alternativa_bajo_30kcal_porcion": {
+                "activo": True, "umbral_kcal_porcion": 30, "factor_base_g": 50,
+            },
+            "claims": copy.deepcopy(_construir_perfil_cl_rsa()["descriptores_nutricionales"]["claims"]),
+        },
+        "reglas_infantiles": {
+            "activo": True,
+            "limite_azucar_anadido_g": 0.0,
+            "limite_fibra_g": 5.0,
+            "limite_sodio_mg": 100.0,
+            "prohibir_edulcorantes_no_nutritivos": True,
+            "prohibir_colorantes_criticos": True,
+        },
+    }
+
+
+PERFIL_CO_RES2492: dict = _construir_perfil_co_res2492()
+
+
+def obtener_perfil_co_res2492() -> dict:
+    """Copia profunda de PERFIL_CO_RES2492 — mismo motivo que
+    obtener_perfil_cl_rsa()."""
+    return copy.deepcopy(PERFIL_CO_RES2492)
 
 
 # ══════════════════════════════════════════════════════════════════════════════

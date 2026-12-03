@@ -30,7 +30,8 @@ from src.normativas import (PERFIL_CL_RSA, obtener_perfil_cl_rsa, calcular_sello
                             validar_alimento_infantil, redondear_valor_json,
                             nutrientes_ocultos_tabla_json,
                             PERFIL_MX_NOM051, obtener_perfil_mx_nom051,
-                            evaluar_leyendas_frontales_json)
+                            evaluar_leyendas_frontales_json,
+                            PERFIL_CO_RES2492, obtener_perfil_co_res2492)
 from src.services import normativa_service
 from src.utils.redondeo import redondear_minsal
 
@@ -576,6 +577,100 @@ def test_obtener_perfil_mx_nom051_no_muta_el_original():
     print("OK — obtener_perfil_mx_nom051() devuelve una copia profunda independiente")
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# PERFIL_CO_RES2492 — Colombia, Res. 810/2021 modificada por Res. 2492/2022
+# ──────────────────────────────────────────────────────────────────────────────
+
+def test_co_sin_sello_de_calorias_pero_con_los_4_restantes():
+    """Colombia no tiene octágono de calorías: energia_kcal alta por sí
+    sola nunca genera sello, pero azúcares/grasas saturadas/trans/sodio
+    sobre su umbral sí los 4, con ingrediente crítico presente."""
+    tabla_sobre_umbral = {"energia_kcal": 400, "azucares_totales_g": 20,
+                          "grasa_saturada_g": 20, "acidos_grasos_trans_g": 10,
+                          "sodio_mg": 500}
+    resultados = calcular_sellos_json(PERFIL_CO_RES2492, tabla_sobre_umbral, {}, critico=True)
+    sellos = [r for r in resultados if r["categoria"] == "Sello"]
+    assert not any("Calor" in r["nombre"] for r in sellos)
+    assert len(sellos) == 4
+    assert all(r["resultado"] == "Con Sello" for r in sellos)
+    print("OK — CO_RES2492: sin octágono de calorías, con los 4 de azúcares/grasas/sodio")
+
+
+def test_co_leyenda_edulcorantes_independiente_de_criticos_anadidos():
+    """El 5º octágono de edulcorantes se dispara por la ficha de
+    etiquetado, sin importar si el producto tiene o no azúcares/grasas/
+    sodio añadidos (a diferencia de los sellos, que sí lo exigen)."""
+    engine = _engine()
+    with Session(engine) as s:
+        aspartamo = Ingrediente(nombre="Aspartamo", fabricante="A", declarables=["aspartamo"])
+        s.add(aspartamo)
+        s.flush()
+        prod = Producto(nombre="Agua Saborizada")
+        prod.receta_ingredientes = [RecetaIngrediente(ingrediente=aspartamo, proporcion=1.0)]
+        s.add(prod)
+        s.commit()
+
+        ficha = consolidar_etiquetado(prod, perfil=PERFIL_CO_RES2492)
+        leyendas = evaluar_leyendas_frontales_json(PERFIL_CO_RES2492, ficha)
+        assert leyendas == ["CONTIENE EDULCORANTES"]
+
+        tabla_sin_criticos = {"energia_kcal": 50, "azucares_totales_g": 0,
+                              "grasa_saturada_g": 0, "acidos_grasos_trans_g": 0,
+                              "sodio_mg": 0}
+        sellos = calcular_sellos_json(PERFIL_CO_RES2492, tabla_sin_criticos, {}, critico=False)
+        assert not any(r["categoria"] == "Sello" for r in sellos)
+    print("OK — CO_RES2492: CONTIENE EDULCORANTES se dispara sin azúcares/grasas/sodio añadidos")
+
+
+def test_co_micronutrientes_obligatorios_aunque_aporten_0_pct():
+    """Vitamina A/D, Hierro, Calcio y Zinc deben aparecer en la tabla con
+    0 y 0% DDR si el producto no los declara, en vez de desaparecer."""
+    resultado = evaluar_micronutrientes_json(PERFIL_CO_RES2492, aportes_100g={}, porcion_g=100.0)
+    por_nombre = {r["nombre"]: r for r in resultado["tabla"]}
+    for nombre in ("Vitamina A", "Vitamina D", "Hierro", "Calcio", "Zinc"):
+        assert nombre in por_nombre, f"{nombre} debía aparecer aunque el aporte sea 0"
+        assert por_nombre[nombre]["cantidad_100g"] == 0.0
+        assert por_nombre[nombre]["pct_ddr"] == 0.0
+    # Un micronutriente NO obligatorio y sin aporte no debe aparecer.
+    assert "Vitamina C" not in por_nombre
+    print("OK — CO_RES2492: micronutrientes obligatorios se declaran con 0/0% si faltan")
+
+
+def test_co_sello_bloquea_claims_y_negrita_alergenos():
+    """Con un sello activo (azúcares añadidos sobre umbral) los
+    destacadores se bloquean, y el alérgeno (leche) se ve en negrita en
+    la lista de ingredientes (al revés de edulcorantes/colorantes)."""
+    engine = _engine()
+    with Session(engine) as s:
+        leche = Ingrediente(nombre="Suero", fabricante="B", declarables=["leche"])
+        s.add(leche)
+        s.flush()
+        prod = Producto(nombre="Postre Colombia")
+        prod.receta_ingredientes = [RecetaIngrediente(ingrediente=leche, proporcion=1.0)]
+        s.add(prod)
+        s.commit()
+
+        texto = consolidar_etiquetado(prod, perfil=PERFIL_CO_RES2492).texto_ingredientes()
+        assert "**Suero (Leche)**" in texto
+
+        tabla_con_sello = {"energia_kcal": 200, "azucares_totales_g": 20,
+                           "grasa_saturada_g": 0, "acidos_grasos_trans_g": 0, "sodio_mg": 0}
+        tabla_porcion_libre = {"grasa_total_g": 0.0, "colesterol_mg": 0.0}
+        resultados = calcular_sellos_json(PERFIL_CO_RES2492, tabla_con_sello,
+                                          tabla_porcion_libre, critico=True)
+        assert any(r["resultado"] == "Con Sello" for r in resultados if r["categoria"] == "Sello")
+        destacadores = [r for r in resultados if r["categoria"] == "Destacador"]
+        assert destacadores and all(r["resultado"] == "" for r in destacadores)
+    print("OK — CO_RES2492: sello bloquea destacadores; alérgeno en negrita (leche)")
+
+
+def test_obtener_perfil_co_res2492_no_muta_el_original():
+    perfil = obtener_perfil_co_res2492()
+    perfil["sellos_advertencia"]["umbrales_solidos"][0]["umbral"] = 999
+    assert PERFIL_CO_RES2492["sellos_advertencia"]["umbrales_solidos"][0]["umbral"] != 999
+    print("OK — obtener_perfil_co_res2492() devuelve una copia profunda independiente")
+
+
 if __name__ == "__main__":
     test_paridad_sellos_cl_rsa_via_json_guardado()
     test_paridad_redondeo_minsal()
@@ -601,3 +696,8 @@ if __name__ == "__main__":
     test_mx_leyenda_frontal_edulcorantes_bloquea_destacadores()
     test_mx_negrita_alergenos_si_no_edulcorantes_ni_colorantes()
     test_obtener_perfil_mx_nom051_no_muta_el_original()
+    test_co_sin_sello_de_calorias_pero_con_los_4_restantes()
+    test_co_leyenda_edulcorantes_independiente_de_criticos_anadidos()
+    test_co_micronutrientes_obligatorios_aunque_aporten_0_pct()
+    test_co_sello_bloquea_claims_y_negrita_alergenos()
+    test_obtener_perfil_co_res2492_no_muta_el_original()

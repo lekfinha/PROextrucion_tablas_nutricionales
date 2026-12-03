@@ -333,6 +333,19 @@ def asegurar_normativa_mx_nom051() -> bool:
         es_activa=False)
 
 
+def asegurar_normativa_co_res2492() -> bool:
+    """Normativa "CO_RES2492" (Colombia — Res. 810 de 2021 modificada por
+    Res. 2492 de 2022) — nace es_activa=False: Chile sigue siendo la
+    normativa global activa por defecto. Ver _asegurar_normativa_sistema()."""
+    from src.normativas import PERFIL_CO_RES2492
+    return _asegurar_normativa_sistema(
+        "CO_RES2492", PERFIL_CO_RES2492,
+        ("Octágonos de advertencia (Res. 810/2021 y Res. 2492/2022), VRN de "
+        "micronutrientes, alérgenos/aditivos y leyenda frontal de "
+        "edulcorantes vigentes en Colombia."),
+        es_activa=False)
+
+
 def asegurar_configuracion_global() -> bool:
     """
     Crea el registro único (id=1) de ConfiguracionGlobal si todavía no
